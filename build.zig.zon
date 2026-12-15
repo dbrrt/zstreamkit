@@ -1,0 +1,17 @@
+.{
+    .name = .zstreamkit,
+    .version = "0.0.1",
+    .fingerprint = 0xad0729f9f1028f0,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .bolt = .{
+            .url = "git+https://github.com/dbrrt/bolt.git#9f4cd02097b8281035c3870633c8d958f3004eed",
+            .hash = "bolt-0.0.3-l9dcs1t1DADy6jfeKgwJ_dEQx5J1MNux9sLzGcOfMyok",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

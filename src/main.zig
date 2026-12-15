@@ -1,0 +1,82 @@
+const std = @import("std");
+const zstreamkit = @import("zstreamkit");
+
+const dev_cert = @embedFile("dev/localhost.cert.pem");
+const dev_key = @embedFile("dev/localhost.key.pem");
+const default_key = "zstreamkit-dev";
+
+pub fn main(init: std.process.Init) !void {
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+
+    var address: []const u8 = "127.0.0.1";
+    var port: u16 = 8080;
+    var http3 = false;
+    var api_key: []const u8 = default_key;
+    var cert: []const u8 = dev_cert;
+    var key: []const u8 = dev_key;
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--http3")) {
+            http3 = true;
+        } else if (std.mem.eql(u8, arg, "--addr")) {
+            i += 1;
+            if (i >= args.len) return error.MissingAddr;
+            address = args[i];
+        } else if (std.mem.eql(u8, arg, "--port")) {
+            i += 1;
+            if (i >= args.len) return error.MissingPort;
+            port = std.fmt.parseInt(u16, args[i], 10) catch return error.BadPort;
+        } else if (std.mem.eql(u8, arg, "--api-key")) {
+            i += 1;
+            if (i >= args.len) return error.MissingApiKey;
+            api_key = args[i];
+        } else if (std.mem.eql(u8, arg, "--cert")) {
+            i += 1;
+            if (i >= args.len) return error.MissingCert;
+            cert = try readPem(arena, init.io, args[i]);
+        } else if (std.mem.eql(u8, arg, "--key")) {
+            i += 1;
+            if (i >= args.len) return error.MissingKey;
+            key = try readPem(arena, init.io, args[i]);
+        } else if (std.mem.eql(u8, arg, "--help")) {
+            std.log.info(
+                "usage: zstreamkit [--addr 127.0.0.1] [--port 8080] [--http3] [--cert file] [--key file] [--api-key secret]",
+                .{},
+            );
+            return;
+        } else {
+            std.log.err("unknown argument: {s}", .{arg});
+            return error.BadArgument;
+        }
+    }
+
+    if (http3) {
+        std.log.info("zstreamkit on {s}:{d}  HTTP/1.1 HTTP/2 HTTP/3 (alpn h3)", .{ address, port });
+    } else {
+        std.log.info("zstreamkit on http://{s}:{d}/  HTTP/1.1 HTTP/2", .{ address, port });
+    }
+    std.log.info("moq draft-23 relay  native alpn {s}  GET /v1", .{zstreamkit.alpn});
+    if (std.mem.eql(u8, api_key, default_key)) {
+        std.log.info("api key {s}", .{default_key});
+    }
+    try zstreamkit.start(.{
+        .address = address,
+        .port = port,
+        .http3 = http3,
+        .cert_pem = cert,
+        .key_pem = key,
+        .api_key = api_key,
+    });
+}
+
+fn readPem(arena: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
+    var file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    const buf = try arena.alloc(u8, 8192);
+    const n = try file.readPositionalAll(io, buf, 0);
+    if (n == 0 or n == buf.len) return error.Crypto;
+    return buf[0..n];
+}
