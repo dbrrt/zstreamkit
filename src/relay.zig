@@ -5,7 +5,7 @@ const wire = @import("moq/wire.zig");
 
 pub const max_tracks = 64;
 pub const max_sessions = 128;
-pub const ring = 4;
+pub const ring = 16;
 pub const max_subs = 16;
 pub const inbox = 16;
 pub const max_payload = 16 * 1024;
@@ -33,6 +33,7 @@ const Session = struct {
     used: bool = false,
     can_publish: bool = false,
     can_subscribe: bool = false,
+    paused: bool = false,
     room: [name_max]u8 = [_]u8{0} ** name_max,
     room_len: u8 = 0,
     identity: [name_max]u8 = [_]u8{0} ** name_max,
@@ -184,7 +185,9 @@ pub const Relay = struct {
         const track = &self.tracks[idx];
         var s: u8 = 0;
         while (s < track.sub_count) : (s += 1) {
-            if (track.subs[s] == session) return idx;
+            if (track.subs[s] != session) continue;
+            if (filter == .current_group) self.pushGroup(session, idx);
+            return idx;
         }
         if (track.sub_count == max_subs) return error.Full;
         track.subs[track.sub_count] = session;
@@ -234,7 +237,45 @@ pub const Relay = struct {
         noteLargest(track, group, object_id);
         self.objects +%= 1;
         var s: u8 = 0;
-        while (s < track.sub_count) : (s += 1) self.push(track.subs[s], track_index, slot);
+        while (s < track.sub_count) : (s += 1) {
+            if (self.sessions[track.subs[s]].paused) continue;
+            self.push(track.subs[s], track_index, slot);
+        }
+    }
+
+    pub fn setPaused(self: *Relay, session: u32, paused: bool) Error!void {
+        const sub = try self.take(session);
+        sub.paused = paused;
+    }
+
+    pub fn findTrack(self: *Relay, room_name: []const u8, publisher: []const u8, track_name: []const u8) ?u16 {
+        return self.find(room_name, publisher, track_name);
+    }
+
+    /// Objects still in the ring, oldest first, that fall inside `range`.
+    pub fn ringObjects(self: *const Relay, track_index: u16, range: message.FetchRange, out: *[ring]u8) u8 {
+        if (track_index >= max_tracks or !self.tracks[track_index].used) return 0;
+        const track = &self.tracks[track_index];
+        var n: u8 = 0;
+        var s: u8 = 0;
+        while (s < ring) : (s += 1) {
+            if (track.slot_gen[s] == 0) continue;
+            if (!inRange(track.slot_group[s], track.slot_object[s], range, track)) continue;
+            var at: u8 = 0;
+            while (at < n) : (at += 1) {
+                const other = out[at];
+                if (track.slot_group[s] < track.slot_group[other] or
+                    (track.slot_group[s] == track.slot_group[other] and track.slot_object[s] < track.slot_object[other]))
+                {
+                    var shift = n;
+                    while (shift > at) : (shift -= 1) out[shift] = out[shift - 1];
+                    break;
+                }
+            }
+            out[at] = s;
+            n += 1;
+        }
+        return n;
     }
 
     pub const Polled = struct {
@@ -388,6 +429,7 @@ pub const Relay = struct {
     }
 
     fn push(self: *Relay, session: u32, track_index: u16, slot: u8) void {
+        if (session < max_sessions and self.sessions[session].paused) return;
         self.pushNote(session, track_index, slot, false, self.tracks[track_index].slot_gen[slot]);
     }
 
@@ -444,6 +486,18 @@ fn noteLargest(track: *Track, group: u64, object_id: u64) void {
     track.largest_set = true;
     track.largest_group = group;
     track.largest_object = object_id;
+}
+
+fn inRange(group: u64, object_id: u64, range: message.FetchRange, track: *const Track) bool {
+    if (group < range.start_group) return false;
+    if (group == range.start_group and object_id < range.start_object) return false;
+    const end_group = range.end_group orelse if (track.largest_set) track.largest_group else return false;
+    if (group > end_group) return false;
+    if (group == end_group) {
+        const end_object = range.end_object orelse if (track.largest_set) track.largest_object else return false;
+        if (object_id > end_object) return false;
+    }
+    return true;
 }
 
 fn latest(track: *const Track) ?u8 {

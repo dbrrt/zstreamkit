@@ -109,6 +109,9 @@ fn quicHooks() bind.Hooks {
         .admit = admitHook,
         .announce = announceHook,
         .subscribe = subscribeHook,
+        .pause = pauseHook,
+        .status = statusHook,
+        .fetch = fetchHook,
         .deliverTail = deliverTail,
         .ingestAlias = ingestAliasHook,
         .endTrack = endTrackHook,
@@ -254,6 +257,43 @@ fn subscribeHook(session: u32, publisher: []const u8, track: []const u8, wire: [
     };
 }
 
+fn pauseHook(session: u32, paused: bool) anyerror!void {
+    lock();
+    defer unlock();
+    try hub.relay.setPaused(session, paused);
+}
+
+fn statusHook(session: u32, publisher: []const u8, track: []const u8) anyerror!?@import("moq/message.zig").Location {
+    lock();
+    defer unlock();
+    const owner = hub.relay.sessions[session];
+    if (!owner.used) return error.NotFound;
+    const idx = hub.relay.findTrack(owner.room[0..owner.room_len], publisher, track) orelse return error.NotFound;
+    return hub.relay.largest(idx);
+}
+
+fn fetchHook(session: u32, publisher: []const u8, track: []const u8, range: @import("moq/message.zig").FetchRange, dst: []u8) anyerror!usize {
+    lock();
+    defer unlock();
+    const owner = hub.relay.sessions[session];
+    if (!owner.used or !owner.can_subscribe) return error.Forbidden;
+    const idx = hub.relay.findTrack(owner.room[0..owner.room_len], publisher, track) orelse return error.NotFound;
+    var slots: [relay_mod.ring]u8 = undefined;
+    const n = hub.relay.ringObjects(idx, range, &slots);
+    if (n == 0) return 0;
+    const moq_object = @import("moq/object.zig");
+    const moq_message = @import("moq/message.zig");
+    var used: usize = 0;
+    var i: u8 = 0;
+    while (i < n) : (i += 1) {
+        var slot_buf: [relay_mod.slot_size]u8 = undefined;
+        const wire = hub.relay.copySlot(idx, slots[i], &slot_buf) orelse continue;
+        const got = try moq_object.readSubgroup(wire);
+        used += try moq_message.writeFetchObject(dst[used..], got.group, got.object_id, got.payload);
+    }
+    return used;
+}
+
 fn deliverTail(session: u32, track: u16) void {
     lock();
     defer unlock();
@@ -275,6 +315,7 @@ fn ingestAliasHook(session: u32, alias: u64, group: u64, object_id: u64, payload
     var i: u8 = 0;
     while (hub.relay.subscriberAt(idx, i)) |id| : (i += 1) {
         if (id == session or n == subs.len) continue;
+        if (hub.relay.sessions[id].paused) continue;
         subs[n] = id;
         n += 1;
     }
@@ -2254,9 +2295,9 @@ test "metrics count stored objects, dropped sends, and datagrams" {
     const sub_pkt = try bolt.quic.writeStream(&packet, 0, 0, body[0..sub_n], false);
     _ = bind.onPacket(bob_conn, packet[0..sub_pkt], &out);
 
-    var burst: [512]u8 = undefined;
+    var burst: [2048]u8 = undefined;
     var used: usize = 0;
-    const labels = [_][]const u8{ "a", "b", "c", "d", "e" };
+    const labels = [_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q" };
     for (labels, 0..) |label, i| {
         var encoded: [32]u8 = undefined;
         const n = try moq_object.writeSubgroup(&encoded, alias, 1, @intCast(i), label);
@@ -2280,4 +2321,156 @@ test "metrics count stored objects, dropped sends, and datagrams" {
     try std.testing.expect(std.mem.indexOf(u8, snap.body, "\"datagrams\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, snap.body, "\"tracks\":1") != null);
     try std.testing.expect(hub.relay.objects >= 6);
+}
+
+test "unknown request, update, status, and fetch stay on the session" {
+    const gpa = std.testing.allocator;
+    try boot(gpa, "dev", "127.0.0.1", 8080);
+    defer shutdown();
+    bind.install(quicHooks());
+
+    var scratch: [512]u8 = undefined;
+    const api = [_]bolt.Header{.{ .name = "authorization", .value = "Bearer dev" }};
+    _ = call(&scratch, .POST, "/v1/rooms", &api, "{\"name\":\"demo\"}");
+    const alice_http = call(&scratch, .POST, "/v1/token", &api, "{\"room\":\"demo\",\"identity\":\"alice\"}");
+    var alice_tok: [256]u8 = undefined;
+    const alice = jsonString(alice_http.body, "token", &alice_tok).?;
+    const bob_http = call(&scratch, .POST, "/v1/token", &api, "{\"room\":\"demo\",\"identity\":\"bob\",\"publish\":false}");
+    var bob_tok: [256]u8 = undefined;
+    const bob = jsonString(bob_http.body, "token", &bob_tok).?;
+
+    const alice_conn = try bolt.quic.create(gpa);
+    defer bolt.quic.destroy(gpa, alice_conn);
+    alice_conn.used = true;
+    alice_conn.local_cid = .{ 21, 0, 0, 0, 0, 0, 0, 21 };
+    const bob_conn = try bolt.quic.create(gpa);
+    defer bolt.quic.destroy(gpa, bob_conn);
+    bob_conn.used = true;
+    bob_conn.local_cid = .{ 22, 0, 0, 0, 0, 0, 0, 22 };
+
+    const moq_message = @import("moq/message.zig");
+    const moq_object = @import("moq/object.zig");
+    var body: [512]u8 = undefined;
+    var packet: [640]u8 = undefined;
+    var out: [1024]u8 = undefined;
+    var path: [320]u8 = undefined;
+    const alice_path = std.fmt.bufPrint(&path, "/demo?t={s}", .{alice}) catch unreachable;
+    const setup_n = try moq_message.writeSetup(&body, .{ .authority = "127.0.0.1", .path = alice_path });
+    _ = bind.onPacket(alice_conn, packet[0..try bolt.quic.writeStream(&packet, 2, 0, body[0..setup_n], false)], &out);
+    var bob_path_buf: [320]u8 = undefined;
+    const bob_path = std.fmt.bufPrint(&bob_path_buf, "/demo?t={s}", .{bob}) catch unreachable;
+    const bob_setup_n = try moq_message.writeSetup(&body, .{ .authority = "127.0.0.1", .path = bob_path });
+    _ = bind.onPacket(bob_conn, packet[0..try bolt.quic.writeStream(&packet, 2, 0, body[0..bob_setup_n], false)], &out);
+
+    const pub_n = try moq_message.writePublish(&body, 1, &.{ "demo", "alice" }, "camera", 1);
+    _ = bind.onPacket(alice_conn, packet[0..try bolt.quic.writeStream(&packet, 0, 0, body[0..pub_n], false)], &out);
+    const alias = trackAlias("camera").?;
+    var encoded: [64]u8 = undefined;
+    const key_n = try moq_object.writeSubgroup(&encoded, alias, 4, 0, "key");
+    _ = bind.onPacket(alice_conn, packet[0..try bolt.quic.writeStream(&packet, 6, 0, encoded[0..key_n], true)], &out);
+    const delta_n = try moq_object.writeSubgroup(&encoded, alias, 4, 1, "delta");
+    _ = bind.onPacket(alice_conn, packet[0..try bolt.quic.writeStream(&packet, 10, 0, encoded[0..delta_n], true)], &out);
+
+    var unknown: [8]u8 = undefined;
+    unknown[0] = 0x7f;
+    unknown[1] = 0;
+    const unknown_pkt = try bolt.quic.writeStream(&packet, 0, 0, unknown[0..2], false);
+    const unknown_reply = bind.onPacket(bob_conn, packet[0..unknown_pkt], &out);
+    var err_buf: [128]u8 = undefined;
+    const err_n = collectStream(out[0..unknown_reply], 0, &err_buf);
+    const err_msg = try moq_message.readMessage(err_buf[0..err_n]);
+    try std.testing.expectEqual(moq_message.request_error_type, err_msg.type_id);
+    try std.testing.expectEqual(moq_message.err_not_supported, (try moq_message.readRequestError(err_msg.body)).code);
+
+    const sub_n = try moq_message.writeSubscribe(&body, 1, &.{ "demo", "alice" }, "camera", null);
+    const sub_reply = bind.onPacket(bob_conn, packet[0..try bolt.quic.writeStream(&packet, 4, 0, body[0..sub_n], false)], &out);
+    try std.testing.expect(sub_reply > 0);
+
+    const upd_n = try moq_message.writeRequestUpdate(&body, 2, null, .current_group, null);
+    const upd_reply = bind.onPacket(bob_conn, packet[0..try bolt.quic.writeStream(&packet, 4, sub_n, body[0..upd_n], false)], &out);
+    var upd_buf: [256]u8 = undefined;
+    const upd_got = collectWire(out[0..upd_reply], &upd_buf);
+    try std.testing.expect(upd_got > 0);
+    var saw_key = false;
+    var pos: usize = 0;
+    while (pos < upd_got) {
+        const msg = moq_message.readMessage(upd_buf[pos..upd_got]) catch break;
+        if (msg.type_id == moq_message.request_ok_type) break;
+        pos += msg.consumed;
+    }
+    const Catch = struct {
+        var payload: []const u8 = "";
+        fn see(_: *anyopaque, slice: bolt.quic.StreamSlice) void {
+            if (slice.id % 4 == 3 and slice.id != 3) payload = slice.data;
+        }
+    };
+    Catch.payload = "";
+    bolt.quic.readStreams(out[0..upd_reply], undefined, Catch.see);
+    if (Catch.payload.len != 0) {
+        const origin = try moq_object.readSubgroup(Catch.payload);
+        saw_key = std.mem.eql(u8, origin.payload, "key");
+    }
+    try std.testing.expect(saw_key);
+
+    const bad_upd = try moq_message.writeRequestUpdate(&body, 3, 1, null, null);
+    const bad_reply = bind.onPacket(bob_conn, packet[0..try bolt.quic.writeStream(&packet, 8, 0, body[0..bad_upd], false)], &out);
+    const bad_n = collectStream(out[0..bad_reply], 8, &err_buf);
+    try std.testing.expectEqual(moq_message.err_does_not_exist, (try moq_message.readRequestError((try moq_message.readMessage(err_buf[0..bad_n])).body)).code);
+
+    const pause_n = try moq_message.writeRequestUpdate(&body, 5, null, null, true);
+    _ = bind.onPacket(bob_conn, packet[0..try bolt.quic.writeStream(&packet, 4, sub_n + upd_n, body[0..pause_n], false)], &out);
+    const bob_session = hub.relay.sessions[1].used;
+    _ = bob_session;
+    const live_n = try moq_object.writeSubgroup(&encoded, alias, 4, 2, "live");
+    bob_conn.send_len = 0;
+    _ = bind.onPacket(alice_conn, packet[0..try bolt.quic.writeStream(&packet, 14, 0, encoded[0..live_n], true)], &out);
+    try std.testing.expectEqual(@as(usize, 0), bob_conn.send_len);
+
+    const resume_n = try moq_message.writeRequestUpdate(&body, 6, null, null, false);
+    _ = bind.onPacket(bob_conn, packet[0..try bolt.quic.writeStream(&packet, 4, sub_n + upd_n + pause_n, body[0..resume_n], false)], &out);
+    const next_n = try moq_object.writeSubgroup(&encoded, alias, 4, 3, "next");
+    bob_conn.send_len = 0;
+    _ = bind.onPacket(alice_conn, packet[0..try bolt.quic.writeStream(&packet, 18, 0, encoded[0..next_n], true)], &out);
+    try std.testing.expect(bob_conn.send_len > 0);
+
+    const st_n = try moq_message.writeTrackStatus(&body, 7, &.{ "demo", "alice" }, "camera");
+    const st_reply = bind.onPacket(bob_conn, packet[0..try bolt.quic.writeStream(&packet, 12, 0, body[0..st_n], false)], &out);
+    const st_got = collectStream(out[0..st_reply], 12, &err_buf);
+    const st_msg = try moq_message.readMessage(err_buf[0..st_got]);
+    try std.testing.expectEqual(moq_message.request_ok_type, st_msg.type_id);
+
+    const miss_n = try moq_message.writeTrackStatus(&body, 8, &.{ "demo", "alice" }, "missing");
+    const miss_reply = bind.onPacket(bob_conn, packet[0..try bolt.quic.writeStream(&packet, 16, 0, body[0..miss_n], false)], &out);
+    const miss_got = collectStream(out[0..miss_reply], 16, &err_buf);
+    try std.testing.expectEqual(moq_message.err_does_not_exist, (try moq_message.readRequestError((try moq_message.readMessage(err_buf[0..miss_got])).body)).code);
+
+    const fetch_n = try moq_message.writeFetch(&body, 9, &.{ "demo", "alice" }, "camera", .{ .start_group = 4, .start_object = 0, .end_group = 4, .end_object = 1 });
+    const fetch_reply = bind.onPacket(bob_conn, packet[0..try bolt.quic.writeStream(&packet, 20, 0, body[0..fetch_n], false)], &out);
+    var fetch_buf: [512]u8 = undefined;
+    const fetch_got = collectWire(out[0..fetch_reply], &fetch_buf);
+    try std.testing.expect(fetch_got > 0);
+    var saw_fetch = false;
+    var fp: usize = 0;
+    while (fp < fetch_got) {
+        const msg = moq_message.readMessage(fetch_buf[fp..fetch_got]) catch break;
+        fp += msg.consumed;
+    }
+    // FETCH objects ride a unidirectional stream after the header.
+    var scan: usize = 0;
+    while (scan < fetch_got) : (scan += 1) {
+        if (fetch_buf[scan] == moq_message.fetch_header_type) {
+            const obj = try moq_message.readFetchObject(fetch_buf[scan + 2 .. fetch_got]);
+            saw_fetch = std.mem.eql(u8, obj.payload, "key");
+            break;
+        }
+    }
+    try std.testing.expect(saw_fetch);
+
+    const stop = [_]u8{ 0x05, 20, 0 };
+    _ = bind.onPacket(bob_conn, &stop, &out);
+
+    bind.goaway();
+    const again_n = try moq_message.writeSetup(&body, .{ .authority = "127.0.0.1", .path = bob_path });
+    const refused = bind.onPacket(bob_conn, packet[0..try bolt.quic.writeStream(&packet, 2, bob_setup_n, body[0..again_n], false)], &out);
+    try std.testing.expectEqual(@as(usize, 0), refused);
 }

@@ -22,6 +22,9 @@ pub const Hooks = struct {
     admit: *const fn (token: []const u8, room_name: []const u8) anyerror!u32,
     announce: *const fn (session: u32, track: []const u8) anyerror!u64,
     subscribe: *const fn (session: u32, publisher: []const u8, track: []const u8, wire: []u8, filter: message.SubscribeFilter) anyerror!Subscribed,
+    pause: *const fn (session: u32, paused: bool) anyerror!void,
+    status: *const fn (session: u32, publisher: []const u8, track: []const u8) anyerror!?message.Location,
+    fetch: *const fn (session: u32, publisher: []const u8, track: []const u8, range: message.FetchRange, dst: []u8) anyerror!usize,
     /// Objects of the current group that follow the one just sent on subscribe.
     deliverTail: *const fn (session: u32, track: u16) void,
     /// `alias` is the track alias from the subgroup header or object datagram.
@@ -44,14 +47,23 @@ const BoundPub = struct {
 const BoundSub = struct {
     used: bool = false,
     stream: u64 = 0,
+    request_id: u64 = 0,
     publisher: [relay.name_max]u8 = [_]u8{0} ** relay.name_max,
     publisher_len: u8 = 0,
     name: [relay.name_max]u8 = [_]u8{0} ** relay.name_max,
     len: u8 = 0,
+    filter: message.SubscribeFilter = .latest,
+    paused: bool = false,
 };
 
-const max_links = 32;
-const max_streams = 8;
+const BoundFetch = struct {
+    used: bool = false,
+    stream: u64 = 0,
+    data_stream: u64 = 0,
+};
+
+const max_links = 128;
+const max_streams = 32;
 const stream_cap = relay.max_payload + 128;
 /// One QUIC packet can carry about this much STREAM payload. The rest waits for the next packet.
 const quic_chunk = 1000;
@@ -75,7 +87,7 @@ const Outbox = struct {
 };
 
 /// Objects waiting on one connection. The head is the object in flight.
-const out_queue: u8 = 4;
+const out_queue: u8 = 16;
 
 const Link = struct {
     used: bool = false,
@@ -90,6 +102,7 @@ const Link = struct {
     streams: [max_streams]Stream = [_]Stream{.{}} ** max_streams,
     pubs: [4]BoundPub = [_]BoundPub{.{}} ** 4,
     subs: [16]BoundSub = [_]BoundSub{.{}} ** 16,
+    fetches: [4]BoundFetch = [_]BoundFetch{.{}} ** 4,
     outq: [out_queue]Outbox = [_]Outbox{.{}} ** out_queue,
     out_head: u8 = 0,
     out_tail: u8 = 0,
@@ -97,6 +110,7 @@ const Link = struct {
 };
 
 var hooks: ?Hooks = null;
+var draining: bool = false;
 var links: [max_links]Link = [_]Link{.{}} ** max_links;
 var by_session: [relay.max_sessions]?*bolt.quic.QuicConn = .{null} ** relay.max_sessions;
 
@@ -120,6 +134,7 @@ pub fn reset() void {
     for (&by_session) |*slot| slot.* = null;
     dropped_objects = 0;
     sent_datagrams = 0;
+    draining = false;
 }
 
 /// Drop a departed participant so later objects are not queued on their connection.
@@ -135,6 +150,7 @@ pub fn forget(session: u32) void {
 /// The worker is about to wipe `conn`. Drop the participant when this connection had joined.
 /// Queue GOAWAY on every joined control stream. The next packet carries it.
 pub fn goaway() void {
+    draining = true;
     var msg: [32]u8 = undefined;
     const n = message.writeGoaway(&msg, "", 0) catch return;
     for (&links) |*link| {
@@ -273,11 +289,17 @@ fn handle(visit: anytype, stream_id: u64, msg: message.Message) void {
         message.subscribe_type => handleSubscribe(visit, stream_id, msg.body),
         message.publish_type => handlePublish(visit, stream_id, msg.body),
         message.publish_done_type => handlePublishDone(visit, stream_id, msg.body),
-        else => {},
+        message.request_update_type => handleUpdate(visit, stream_id, msg.body),
+        message.track_status_type => handleStatus(visit, stream_id, msg.body),
+        message.fetch_type => handleFetch(visit, stream_id, msg.body),
+        else => {
+            if (stream_id % 4 == 0) replyError(visit, stream_id, message.err_not_supported, "unknown");
+        },
     }
 }
 
 fn handleSetup(visit: anytype, body: []const u8) void {
+    if (draining) return;
     if (visit.link.joined) return;
     const view = message.readSetup(body, false) catch return;
     const parsed = credentials(view) orelse return;
@@ -311,7 +333,7 @@ fn handleSubscribe(visit: anytype, stream_id: u64, body: []const u8) void {
         &wire,
         view.filter,
     ) catch |err| return replyError(visit, stream_id, requestCode(err), "track");
-    rememberSub(visit.link, stream_id, publisher[0..view.fields[1].len], track[0..view.track.len]);
+    rememberSub(visit.link, stream_id, view.request_id, publisher[0..view.fields[1].len], track[0..view.track.len], view.filter);
     var ok_buf: [128]u8 = undefined;
     const n = message.writeSubscribeOk(&ok_buf, sub.alias, null, sub.largest) catch return;
     _ = emit(visit, stream_id, 0, ok_buf[0..n], false);
@@ -551,7 +573,10 @@ fn cancelStream(visit: anytype, stream_id: u64) void {
         visit.api.unsubscribe(visit.link.session, publisher[0..plen], track[0..tlen]) catch {};
         return;
     }
-    const name = pubName(visit.link, stream_id) orelse return;
+    const name = pubName(visit.link, stream_id) orelse {
+        clearFetch(visit.link, stream_id);
+        return;
+    };
     var copy: [relay.name_max]u8 = undefined;
     const n = name.len;
     @memcpy(copy[0..n], name);
@@ -559,9 +584,11 @@ fn cancelStream(visit: anytype, stream_id: u64) void {
     visit.api.endTrack(visit.link.session, copy[0..n]) catch {};
 }
 
-fn rememberSub(link: *Link, stream: u64, publisher: []const u8, name: []const u8) void {
+fn rememberSub(link: *Link, stream: u64, request_id: u64, publisher: []const u8, name: []const u8, filter: message.SubscribeFilter) void {
     for (&link.subs) |*slot| {
         if (!slot.used or slot.stream != stream) continue;
+        slot.request_id = request_id;
+        slot.filter = filter;
         @memcpy(slot.publisher[0..publisher.len], publisher);
         slot.publisher_len = @intCast(publisher.len);
         @memcpy(slot.name[0..name.len], name);
@@ -570,14 +597,109 @@ fn rememberSub(link: *Link, stream: u64, publisher: []const u8, name: []const u8
     }
     for (&link.subs) |*slot| {
         if (slot.used) continue;
+        slot.* = .{};
         slot.used = true;
         slot.stream = stream;
+        slot.request_id = request_id;
+        slot.filter = filter;
         @memcpy(slot.publisher[0..publisher.len], publisher);
         slot.publisher_len = @intCast(publisher.len);
         @memcpy(slot.name[0..name.len], name);
         slot.len = @intCast(name.len);
         return;
     }
+}
+
+fn handleUpdate(visit: anytype, stream_id: u64, body: []const u8) void {
+    if (!visit.link.joined) return replyError(visit, stream_id, message.err_unauthorized, "setup");
+    const update = message.readRequestUpdate(body) catch return replyError(visit, stream_id, message.err_malformed_track, "update");
+    const sub = subAtMut(visit.link, stream_id) orelse return replyError(visit, stream_id, message.err_does_not_exist, "update");
+    if (update.params.paused) |paused| {
+        visit.api.pause(visit.link.session, paused) catch return replyError(visit, stream_id, message.err_internal, "pause");
+        sub.paused = paused;
+    }
+    if (update.params.filter_set and update.params.filter == .current_group and sub.filter != .current_group) {
+        var wire: [relay.slot_size]u8 = undefined;
+        const again = visit.api.subscribe(
+            visit.link.session,
+            sub.publisher[0..sub.publisher_len],
+            sub.name[0..sub.len],
+            &wire,
+            .current_group,
+        ) catch |err| return replyError(visit, stream_id, requestCode(err), "update");
+        sub.filter = .current_group;
+        if (again.wire_len != 0) sendObject(visit, &.{visit.link.session}, wire[0..again.wire_len]);
+        if (again.catchup) visit.api.deliverTail(visit.link.session, again.track);
+    }
+    var ok_buf: [16]u8 = undefined;
+    const n = message.writeRequestOk(&ok_buf) catch return;
+    _ = emit(visit, stream_id, 0, ok_buf[0..n], false);
+    _ = update.request_id;
+}
+
+fn handleStatus(visit: anytype, stream_id: u64, body: []const u8) void {
+    if (!visit.link.joined) return replyError(visit, stream_id, message.err_unauthorized, "setup");
+    const view = message.readTrackStatus(body) catch return replyError(visit, stream_id, message.err_malformed_track, "status");
+    if (view.field_count < 2) return replyError(visit, stream_id, message.err_malformed_track, "status");
+    const largest = visit.api.status(visit.link.session, view.fields[1], view.track) catch |err| {
+        return replyError(visit, stream_id, requestCode(err), "status");
+    };
+    var ok_buf: [64]u8 = undefined;
+    const n = message.writeRequestOkLargest(&ok_buf, largest) catch return;
+    _ = emit(visit, stream_id, 0, ok_buf[0..n], true);
+}
+
+fn handleFetch(visit: anytype, stream_id: u64, body: []const u8) void {
+    if (!visit.link.joined) return replyError(visit, stream_id, message.err_unauthorized, "setup");
+    const view = message.readFetch(body) catch return replyError(visit, stream_id, message.err_malformed_track, "fetch");
+    if (view.field_count < 2) return replyError(visit, stream_id, message.err_malformed_track, "fetch");
+    var objects: [relay.slot_size]u8 = undefined;
+    const n = visit.api.fetch(visit.link.session, view.fields[1], view.track, view.range, &objects) catch |err| {
+        const code = if (err == error.NotFound) message.err_does_not_exist else if (err == error.Payload) message.err_invalid_range else requestCode(err);
+        return replyError(visit, stream_id, code, "fetch");
+    };
+    if (n == 0) return replyError(visit, stream_id, message.err_invalid_range, "fetch");
+    var wire: [relay.slot_size]u8 = undefined;
+    const header_n = message.writeFetchHeader(&wire, view.request_id) catch return;
+    if (header_n + n > wire.len) return replyError(visit, stream_id, message.err_unavailable, "fetch");
+    @memcpy(wire[header_n..][0..n], objects[0..n]);
+    var ok_buf: [16]u8 = undefined;
+    const ok_n = message.writeRequestOk(&ok_buf) catch return;
+    _ = emit(visit, stream_id, 0, ok_buf[0..ok_n], false);
+    const data_id = visit.link.next_uni;
+    visit.link.next_uni += 4;
+    rememberFetch(visit.link, stream_id, data_id);
+    sendFetch(visit, data_id, wire[0 .. header_n + n]);
+}
+
+fn sendFetch(visit: anytype, stream_id: u64, wire: []const u8) void {
+    const box = enqueue(visit.link, wire) orelse return;
+    box.id = stream_id;
+    if (visit.link.out_count == 1) {
+        box.off = emitChunk(visit, box);
+        if (box.off >= box.len) popOut(visit.link);
+    }
+}
+
+fn rememberFetch(link: *Link, stream: u64, data_stream: u64) void {
+    for (&link.fetches) |*slot| {
+        if (slot.used) continue;
+        slot.* = .{ .used = true, .stream = stream, .data_stream = data_stream };
+        return;
+    }
+}
+
+fn clearFetch(link: *Link, stream: u64) void {
+    for (&link.fetches) |*slot| {
+        if (slot.used and slot.stream == stream) slot.used = false;
+    }
+}
+
+fn subAtMut(link: *Link, stream: u64) ?*BoundSub {
+    for (&link.subs) |*slot| {
+        if (slot.used and slot.stream == stream) return slot;
+    }
+    return null;
 }
 
 fn subAt(link: *const Link, stream: u64) ?*const BoundSub {

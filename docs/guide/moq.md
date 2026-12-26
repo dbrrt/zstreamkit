@@ -19,6 +19,8 @@ SETUP uses path `/demo?t=<token>`, where `demo` is the room and the token is the
 
 `PUBLISH` announces a track. `SUBSCRIBE` asks for that track. Objects travel as subgroup streams. `PUBLISH_DONE` ends the track.
 
+`REQUEST_UPDATE` on the subscribe stream changes the filter or pauses delivery. `TRACK_STATUS` returns the largest object. `FETCH` returns objects still in the ring. An unknown request returns `REQUEST_ERROR`. After `GOAWAY`, a new SETUP is refused.
+
 A dropped QUIC peer leaves the room. The catalog updates when that close is seen.
 
 ## Probe
