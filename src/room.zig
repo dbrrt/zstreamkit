@@ -28,6 +28,7 @@ const Room = struct {
     name: [name_max]u8 = [_]u8{0} ** name_max,
     name_len: u8 = 0,
     people: [max_people]Person = [_]Person{.{}} ** max_people,
+    max_participants: u8 = max_people,
     catalog_on: bool = false,
     catalog_session: u32 = 0,
     catalog_seq: u64 = 0,
@@ -96,6 +97,7 @@ pub fn start(config: Config) !void {
         bind.install(quicHooks());
         server.quic_alpn = &moq_alpn;
         server.quic_app = bind.onPacket;
+        server.quic_close = bind.onClose;
     }
     try server.run();
 }
@@ -107,9 +109,32 @@ fn quicHooks() bind.Hooks {
         .admit = admitHook,
         .announce = announceHook,
         .subscribe = subscribeHook,
+        .deliverTail = deliverTail,
         .ingestAlias = ingestAliasHook,
         .endTrack = endTrackHook,
+        .unsubscribe = unsubscribeHook,
+        .depart = departHook,
     };
+}
+
+fn unsubscribeHook(session: u32, publisher: []const u8, track: []const u8) anyerror!void {
+    lock();
+    defer unlock();
+    try hub.relay.unsubscribe(session, publisher, track);
+}
+
+fn departHook(session: u32) void {
+    lock();
+    defer unlock();
+    const room = roomBySession(session) orelse {
+        hub.relay.closeSession(session);
+        return;
+    };
+    hub.relay.closeSession(session);
+    for (&room.people) |*person| {
+        if (person.used and person.session == session) person.* = .{};
+    }
+    noteCatalog(room);
 }
 
 fn endTrackHook(session: u32, track: []const u8) anyerror!void {
@@ -188,7 +213,7 @@ fn admitHook(token: []const u8, room_name: []const u8) anyerror!u32 {
     lock();
     defer unlock();
     const room = findRoom(room_name) orelse return error.NotFound;
-    const person = personFor(room, grant.identitySlice()) orelse return error.Full;
+    const person = seat(room, grant.identitySlice()) orelse return error.Full;
     if (!person.used) {
         person.used = true;
         @memcpy(person.identity[0..grant.identity_len], grant.identitySlice());
@@ -212,15 +237,32 @@ fn announceHook(session: u32, track: []const u8) anyerror!u64 {
     return hub.relay.tracks[idx].alias;
 }
 
-fn subscribeHook(session: u32, publisher: []const u8, track: []const u8, wire: []u8) anyerror!bind.Subscribed {
+fn subscribeHook(session: u32, publisher: []const u8, track: []const u8, wire: []u8, filter: @import("moq/message.zig").SubscribeFilter) anyerror!bind.Subscribed {
     lock();
     defer unlock();
-    const idx = try hub.relay.subscribe(session, publisher, track);
-    const copied = hub.relay.copyLatest(idx, wire);
+    const idx = try hub.relay.subscribe(session, publisher, track, filter);
+    const copied = switch (filter) {
+        .latest => hub.relay.copyLatest(idx, wire),
+        .current_group => hub.relay.copyOrigin(idx, wire),
+    };
     return .{
         .alias = hub.relay.tracks[idx].alias,
         .wire_len = if (copied) |bytes| bytes.len else 0,
+        .largest = hub.relay.largest(idx),
+        .catchup = filter == .current_group,
+        .track = idx,
     };
+}
+
+fn deliverTail(session: u32, track: u16) void {
+    lock();
+    defer unlock();
+    var extra: [relay_mod.slot_size]u8 = undefined;
+    var n: u8 = 0;
+    while (hub.relay.groupTail(track, n)) |slot| : (n += 1) {
+        const bytes = hub.relay.copySlot(track, slot, &extra) orelse continue;
+        bind.queue(session, bytes);
+    }
 }
 
 fn ingestAliasHook(session: u32, alias: u64, group: u64, object_id: u64, payload: []const u8, subs: []u32, wire: []u8) anyerror!bind.Ingested {
@@ -284,9 +326,10 @@ fn cors(req: *const bolt.Request, resp: *bolt.Response, next: bolt.Next) void {
 
 const index_body =
     "{\"name\":\"zstreamkit\",\"moq\":\"draft-23\",\"alpn\":\"moqt-23\"," ++
-    "\"routes\":[\"GET /v1/health\",\"POST /v1/rooms\",\"POST /v1/token\"," ++
+    "\"routes\":[\"GET /v1/health\",\"GET /v1/metrics\",\"GET /v1/rooms\",\"POST /v1/rooms\",\"POST /v1/token\"," ++
     "\"POST /v1/rooms/:name/join\",\"POST /v1/rooms/:name/tracks\"," ++
-    "\"POST /v1/rooms/:name/subscribe\",\"POST /v1/rooms/:name/objects\"," ++
+    "\"POST /v1/rooms/:name/subscribe\",\"DELETE /v1/rooms/:name/subscribe\"," ++
+    "\"POST /v1/rooms/:name/objects\"," ++
     "\"GET /v1/rooms/:name/poll\",\"POST /v1/rooms/:name/leave\"," ++
     "\"DELETE /v1/rooms/:name/tracks/:track\"]}";
 
@@ -299,12 +342,37 @@ fn health(_: *const bolt.Request, resp: *bolt.Response, _: *const bolt.Params) v
     sendJson(resp, "{{\"ok\":true,\"moq\":\"draft-23\",\"alpn\":\"moqt-23\"}}", .{});
 }
 
+threadlocal var rooms_buf: [2048]u8 = undefined;
+
+fn listRooms(req: *const bolt.Request, resp: *bolt.Response, _: *const bolt.Params) void {
+    if (!hub.live) return fail(resp, 503, "{\"error\":\"starting\"}");
+    if (!requireApi(req, resp)) return;
+    lock();
+    defer unlock();
+    var n: usize = 0;
+    if (!put(&rooms_buf, &n, "{\"rooms\":[")) return fail(resp, 500, "{\"error\":\"response\"}");
+    var first = true;
+    for (hub.rooms) |room| {
+        if (!room.used) continue;
+        if (!first and !put(&rooms_buf, &n, ",")) return fail(resp, 500, "{\"error\":\"response\"}");
+        first = false;
+        if (!put(&rooms_buf, &n, "\"")) return fail(resp, 500, "{\"error\":\"response\"}");
+        if (!put(&rooms_buf, &n, room.nameSlice())) return fail(resp, 500, "{\"error\":\"response\"}");
+        if (!put(&rooms_buf, &n, "\"")) return fail(resp, 500, "{\"error\":\"response\"}");
+    }
+    if (!put(&rooms_buf, &n, "]}")) return fail(resp, 500, "{\"error\":\"response\"}");
+    resp.setHeader("content-type", "application/json") catch return fail(resp, 500, "{\"error\":\"response\"}");
+    resp.body = rooms_buf[0..n];
+}
+
 fn createRoom(req: *const bolt.Request, resp: *bolt.Response, _: *const bolt.Params) void {
     if (!hub.live) return fail(resp, 503, "{\"error\":\"starting\"}");
     if (!requireApi(req, resp)) return;
     var name_buf: [name_max]u8 = undefined;
     const name = jsonString(req.body, "name", &name_buf) orelse return fail(resp, 400, "{\"error\":\"name\"}");
     relay_mod.validName(name) catch return fail(resp, 400, "{\"error\":\"name\"}");
+    const cap_raw = jsonUint(req.body, "max") catch return fail(resp, 400, "{\"error\":\"max\"}");
+    if (cap_raw) |cap| if (cap == 0 or cap > max_people) return fail(resp, 400, "{\"error\":\"max\"}");
 
     lock();
     defer unlock();
@@ -314,15 +382,41 @@ fn createRoom(req: *const bolt.Request, resp: *bolt.Response, _: *const bolt.Par
         created.used = true;
         @memcpy(created.name[0..name.len], name);
         created.name_len = @intCast(name.len);
+        created.max_participants = if (cap_raw) |cap| @intCast(cap) else max_people;
         fresh = true;
         break :blk created;
     };
     if (fresh) noteCatalog(room);
-    sendJson(resp, "{{\"name\":\"{s}\",\"moqt\":\"moqt://{s}:{d}/{s}\"}}", .{
+    sendJson(resp, "{{\"name\":\"{s}\",\"max\":{d},\"moqt\":\"moqt://{s}:{d}/{s}\"}}", .{
         name,
+        room.max_participants,
         hub.host[0..hub.host_len],
         hub.port,
         name,
+    });
+}
+
+fn metrics(req: *const bolt.Request, resp: *bolt.Response, _: *const bolt.Params) void {
+    if (!hub.live) return fail(resp, 503, "{\"error\":\"starting\"}");
+    if (!requireApi(req, resp)) return;
+    lock();
+    defer unlock();
+    var rooms: usize = 0;
+    var people: usize = 0;
+    var tracks: u16 = 0;
+    for (hub.rooms) |room| {
+        if (!room.used) continue;
+        rooms += 1;
+        people += countPeople(&room);
+        tracks += userTrackCount(room.nameSlice());
+    }
+    sendJson(resp, "{{\"rooms\":{d},\"participants\":{d},\"tracks\":{d},\"objects\":{d},\"dropped\":{d},\"datagrams\":{d}}}", .{
+        rooms,
+        people,
+        tracks,
+        hub.relay.objects,
+        bind.dropped(),
+        bind.datagrams(),
     });
 }
 
@@ -395,7 +489,7 @@ fn join(req: *const bolt.Request, resp: *bolt.Response, params: *const bolt.Para
     lock();
     defer unlock();
     const room = findRoom(name) orelse return fail(resp, 404, "{\"error\":\"room\"}");
-    const person = personFor(room, grant.identitySlice()) orelse return fail(resp, 503, "{\"error\":\"full\"}");
+    const person = seat(room, grant.identitySlice()) orelse return fail(resp, 503, "{\"error\":\"full\"}");
     if (!person.used) {
         person.used = true;
         @memcpy(person.identity[0..grant.identity_len], grant.identitySlice());
@@ -460,7 +554,7 @@ fn addTrack(req: *const bolt.Request, resp: *bolt.Response, params: *const bolt.
     if (!grant.publish) return fail(resp, 403, "{\"error\":\"publish\"}");
     var track_buf: [name_max]u8 = undefined;
     const track = jsonString(req.body, "track", &track_buf) orelse return fail(resp, 400, "{\"error\":\"track\"}");
-    relay_mod.validName(track) catch return fail(resp, 400, "{\"error\":\"track\"}");
+    relay_mod.validTrack(track) catch return fail(resp, 400, "{\"error\":\"track\"}");
 
     lock();
     defer unlock();
@@ -488,18 +582,47 @@ fn subscribe(req: *const bolt.Request, resp: *bolt.Response, params: *const bolt
     var track_buf: [name_max]u8 = undefined;
     const publisher = jsonString(req.body, "publisher", &pub_buf) orelse return fail(resp, 400, "{\"error\":\"publisher\"}");
     const track = jsonString(req.body, "track", &track_buf) orelse return fail(resp, 400, "{\"error\":\"track\"}");
+    var filter_buf: [16]u8 = undefined;
+    const filter: @import("moq/message.zig").SubscribeFilter = if (jsonString(req.body, "filter", &filter_buf)) |kind| blk: {
+        if (std.mem.eql(u8, kind, "group")) break :blk .current_group;
+        if (std.mem.eql(u8, kind, "latest")) break :blk .latest;
+        return fail(resp, 400, "{\"error\":\"filter\"}");
+    } else .latest;
 
     lock();
     defer unlock();
     const room = findRoom(name) orelse return fail(resp, 404, "{\"error\":\"room\"}");
     const person = findPerson(room, grant.identitySlice()) orelse return fail(resp, 409, "{\"error\":\"join\"}");
-    _ = hub.relay.subscribe(person.session, publisher, track) catch |err| switch (err) {
+    _ = hub.relay.subscribe(person.session, publisher, track, filter) catch |err| switch (err) {
         error.NotFound => return fail(resp, 404, "{\"error\":\"track\"}"),
         error.Forbidden => return fail(resp, 403, "{\"error\":\"subscribe\"}"),
         error.Full => return fail(resp, 503, "{\"error\":\"full\"}"),
         else => return fail(resp, 400, "{\"error\":\"track\"}"),
     };
     sendJson(resp, "{{\"publisher\":\"{s}\",\"track\":\"{s}\"}}", .{ publisher, track });
+}
+
+fn dropSubscribe(req: *const bolt.Request, resp: *bolt.Response, params: *const bolt.Params) void {
+    if (!hub.live) return fail(resp, 503, "{\"error\":\"starting\"}");
+    const name = params.get("name") orelse return fail(resp, 400, "{\"error\":\"name\"}");
+    var grant: Grant = .{};
+    if (!requireGrant(req, resp, name, &grant)) return;
+    if (!grant.subscribe) return fail(resp, 403, "{\"error\":\"subscribe\"}");
+    var pub_buf: [name_max]u8 = undefined;
+    var track_buf: [name_max]u8 = undefined;
+    const publisher = jsonString(req.body, "publisher", &pub_buf) orelse return fail(resp, 400, "{\"error\":\"publisher\"}");
+    const track = jsonString(req.body, "track", &track_buf) orelse return fail(resp, 400, "{\"error\":\"track\"}");
+
+    lock();
+    defer unlock();
+    const room = findRoom(name) orelse return fail(resp, 404, "{\"error\":\"room\"}");
+    const person = findPerson(room, grant.identitySlice()) orelse return fail(resp, 409, "{\"error\":\"join\"}");
+    hub.relay.unsubscribe(person.session, publisher, track) catch |err| switch (err) {
+        error.NotFound => return fail(resp, 404, "{\"error\":\"track\"}"),
+        error.Forbidden => return fail(resp, 403, "{\"error\":\"subscribe\"}"),
+        else => return fail(resp, 400, "{\"error\":\"track\"}"),
+    };
+    sendJson(resp, "{{\"publisher\":\"{s}\",\"track\":\"{s}\",\"subscribed\":false}}", .{ publisher, track });
 }
 
 threadlocal var object_buf: [relay_mod.slot_size]u8 = undefined;
@@ -564,13 +687,16 @@ fn poll(req: *const bolt.Request, resp: *bolt.Response, params: *const bolt.Para
 const Web = bolt.App(&.{cors}, &.{
     bolt.Route.get("/v1", index),
     bolt.Route.get("/v1/health", health),
+    bolt.Route.get("/v1/metrics", metrics),
     bolt.Route.post("/v1/rooms", createRoom),
+    bolt.Route.get("/v1/rooms", listRooms),
     bolt.Route.get("/v1/rooms/:name", getRoom),
     bolt.Route.delete("/v1/rooms/:name", deleteRoom),
     bolt.Route.post("/v1/token", createToken),
     bolt.Route.post("/v1/rooms/:name/join", join),
     bolt.Route.post("/v1/rooms/:name/tracks", addTrack),
     bolt.Route.post("/v1/rooms/:name/subscribe", subscribe),
+    bolt.Route.delete("/v1/rooms/:name/subscribe", dropSubscribe),
     bolt.Route.post("/v1/rooms/:name/objects", postObject),
     bolt.Route.get("/v1/rooms/:name/poll", poll),
     bolt.Route.post("/v1/rooms/:name/leave", leave),
@@ -705,6 +831,12 @@ fn findPerson(room: *Room, identity: []const u8) ?*Person {
         if (person.used and std.mem.eql(u8, person.identitySlice(), identity)) return person;
     }
     return null;
+}
+
+fn seat(room: *Room, identity: []const u8) ?*Person {
+    if (findPerson(room, identity)) |person| return person;
+    if (countPeople(room) >= room.max_participants) return null;
+    return personFor(room, identity);
 }
 
 fn personFor(room: *Room, identity: []const u8) ?*Person {
@@ -1071,7 +1203,7 @@ test "moqt-23 payload joins and fans a subgroup object over quic frames" {
     const Catch = struct {
         var payload: []const u8 = "";
         fn see(_: *anyopaque, slice: bolt.quic.StreamSlice) void {
-            if (slice.data.len > 4) payload = slice.data;
+            if (slice.id % 4 == 3 and slice.id != 3) payload = slice.data;
         }
     };
     bolt.quic.readStreams(out[0..sub_reply], undefined, Catch.see);
@@ -1092,6 +1224,42 @@ fn trackAlias(name: []const u8) ?u64 {
     for (hub.relay.tracks) |track| {
         if (!track.used) continue;
         if (std.mem.eql(u8, track.name[0..track.name_len], name)) return track.alias;
+    }
+    return null;
+}
+
+fn collectStream(frames: []const u8, id: u64, dst: []u8) usize {
+    const Box = struct {
+        var buf: []u8 = &.{};
+        var len: usize = 0;
+        var want: u64 = 0;
+        fn see(_: *anyopaque, slice: bolt.quic.StreamSlice) void {
+            if (slice.id != want) return;
+            if (len + slice.data.len > buf.len) return;
+            @memcpy(buf[len..][0..slice.data.len], slice.data);
+            len += slice.data.len;
+        }
+    };
+    Box.buf = dst;
+    Box.len = 0;
+    Box.want = id;
+    bolt.quic.readStreams(frames, undefined, Box.see);
+    return Box.len;
+}
+
+fn takeDatagram(payload: []const u8) ?[]const u8 {
+    var pos: usize = 0;
+    while (pos < payload.len) {
+        const b = payload[pos];
+        if (b == 0x30) return payload[pos + 1 ..];
+        if (b == 0x31) {
+            pos += 1;
+            const len = bolt.quic.readVarint(payload, &pos) catch return null;
+            if (pos + len > payload.len) return null;
+            const n: usize = @intCast(len);
+            return payload[pos..][0..n];
+        }
+        if (!(bolt.quic.skipAuxFrame(payload, &pos) catch return null)) return null;
     }
     return null;
 }
@@ -1208,8 +1376,8 @@ test "alias routes each track and a large object is sent in chunks" {
     @memcpy(dgram_pkt[1 + len_n ..][0..dgram_n], dgram_body[0..dgram_n]);
     bob_conn.send_len = 0;
     _ = bind.onPacket(alice_conn, dgram_pkt[0 .. 1 + len_n + dgram_n], &out);
-    const pcm_n = collectWire(bob_conn.send_buf[0..bob_conn.send_len], &got_buf);
-    const pcm = try moq_object.readSubgroup(got_buf[0..pcm_n]);
+    const pcm_wire = takeDatagram(bob_conn.send_buf[0..bob_conn.send_len]).?;
+    const pcm = try moq_object.readDatagram(pcm_wire);
     try std.testing.expectEqualStrings("pcm", pcm.payload);
 
     var big: [2000]u8 = undefined;
@@ -1427,4 +1595,689 @@ test "a moq subscriber hears catalog updates" {
     const got_n = collectObject(bob_conn.send_buf[0..bob_conn.send_len], &got);
     const listed = try moq_object.readSubgroup(got[0..got_n]);
     try std.testing.expectEqualStrings("alice/camera\n", listed.payload);
+}
+
+test "connection close drops the participant and rewrites the catalog" {
+    const gpa = std.testing.allocator;
+    try boot(gpa, "dev", "127.0.0.1", 8080);
+    defer shutdown();
+    bind.install(quicHooks());
+
+    var scratch: [512]u8 = undefined;
+    const api = [_]bolt.Header{.{ .name = "authorization", .value = "Bearer dev" }};
+    _ = call(&scratch, .POST, "/v1/rooms", &api, "{\"name\":\"demo\"}");
+    const alice_http = call(&scratch, .POST, "/v1/token", &api, "{\"room\":\"demo\",\"identity\":\"alice\"}");
+    var alice_tok: [256]u8 = undefined;
+    const alice = jsonString(alice_http.body, "token", &alice_tok).?;
+    const bob_http = call(&scratch, .POST, "/v1/token", &api, "{\"room\":\"demo\",\"identity\":\"bob\",\"publish\":false}");
+    var bob_tok: [256]u8 = undefined;
+    const bob = jsonString(bob_http.body, "token", &bob_tok).?;
+    var alice_auth_buf: [300]u8 = undefined;
+    var bob_auth_buf: [300]u8 = undefined;
+    const alice_auth = std.fmt.bufPrint(&alice_auth_buf, "Bearer {s}", .{alice}) catch unreachable;
+    const bob_auth = std.fmt.bufPrint(&bob_auth_buf, "Bearer {s}", .{bob}) catch unreachable;
+    const alice_h = [_]bolt.Header{.{ .name = "authorization", .value = alice_auth }};
+    const bob_h = [_]bolt.Header{.{ .name = "authorization", .value = bob_auth }};
+    try std.testing.expectEqual(@as(u16, 200), call(&scratch, .POST, "/v1/rooms/demo/join", &alice_h, "").status);
+    try std.testing.expectEqual(@as(u16, 200), call(&scratch, .POST, "/v1/rooms/demo/join", &bob_h, "").status);
+
+    const alice_conn = try bolt.quic.create(gpa);
+    defer bolt.quic.destroy(gpa, alice_conn);
+    alice_conn.used = true;
+    alice_conn.local_cid = .{ 7, 0, 0, 0, 0, 0, 0, 7 };
+    const moq_message = @import("moq/message.zig");
+    const moq_object = @import("moq/object.zig");
+    var body: [400]u8 = undefined;
+    var packet: [512]u8 = undefined;
+    var out: [256]u8 = undefined;
+    var path: [320]u8 = undefined;
+    const alice_path = std.fmt.bufPrint(&path, "/demo?t={s}", .{alice}) catch unreachable;
+    const setup_n = try moq_message.writeSetup(&body, .{ .authority = "127.0.0.1", .path = alice_path });
+    const setup_pkt = try bolt.quic.writeStream(&packet, 2, 0, body[0..setup_n], false);
+    try std.testing.expect(bind.onPacket(alice_conn, packet[0..setup_pkt], &out) > 0);
+
+    try std.testing.expectEqual(@as(u16, 200), call(&scratch, .POST, "/v1/rooms/demo/tracks", &alice_h, "{\"track\":\"camera\"}").status);
+    try std.testing.expectEqual(@as(u16, 200), call(&scratch, .POST, "/v1/rooms/demo/subscribe", &bob_h, "{\"publisher\":\"room\",\"track\":\"catalog\"}").status);
+    const before = call(&scratch, .GET, "/v1/rooms/demo/poll", &bob_h, "");
+    const saw = try moq_object.readSubgroup(before.body);
+    try std.testing.expectEqualStrings("alice/camera\n", saw.payload);
+
+    bind.onClose(alice_conn);
+    const after = call(&scratch, .GET, "/v1/rooms/demo/poll", &bob_h, "");
+    const gone = try moq_object.readSubgroup(after.body);
+    try std.testing.expectEqualStrings("\n", gone.payload);
+    const room = call(&scratch, .GET, "/v1/rooms/demo", &api, "");
+    try std.testing.expect(std.mem.indexOf(u8, room.body, "\"id\":\"alice\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, room.body, "\"id\":\"bob\"") != null);
+}
+
+test "STOP_SENDING ends one subscription and leaves the track up" {
+    const gpa = std.testing.allocator;
+    try boot(gpa, "dev", "127.0.0.1", 8080);
+    defer shutdown();
+    bind.install(quicHooks());
+
+    var scratch: [512]u8 = undefined;
+    const api = [_]bolt.Header{.{ .name = "authorization", .value = "Bearer dev" }};
+    _ = call(&scratch, .POST, "/v1/rooms", &api, "{\"name\":\"demo\"}");
+    const alice_http = call(&scratch, .POST, "/v1/token", &api, "{\"room\":\"demo\",\"identity\":\"alice\"}");
+    var alice_tok: [256]u8 = undefined;
+    const alice = jsonString(alice_http.body, "token", &alice_tok).?;
+    const bob_http = call(&scratch, .POST, "/v1/token", &api, "{\"room\":\"demo\",\"identity\":\"bob\",\"publish\":false}");
+    var bob_tok: [256]u8 = undefined;
+    const bob = jsonString(bob_http.body, "token", &bob_tok).?;
+
+    const alice_conn = try bolt.quic.create(gpa);
+    defer bolt.quic.destroy(gpa, alice_conn);
+    alice_conn.used = true;
+    alice_conn.local_cid = .{ 8, 0, 0, 0, 0, 0, 0, 8 };
+    const bob_conn = try bolt.quic.create(gpa);
+    defer bolt.quic.destroy(gpa, bob_conn);
+    bob_conn.used = true;
+    bob_conn.local_cid = .{ 9, 0, 0, 0, 0, 0, 0, 9 };
+
+    const moq_message = @import("moq/message.zig");
+    const moq_object = @import("moq/object.zig");
+    var body: [400]u8 = undefined;
+    var packet: [512]u8 = undefined;
+    var out: [512]u8 = undefined;
+    var path: [320]u8 = undefined;
+    const alice_path = std.fmt.bufPrint(&path, "/demo?t={s}", .{alice}) catch unreachable;
+    const setup_n = try moq_message.writeSetup(&body, .{ .authority = "127.0.0.1", .path = alice_path });
+    const setup_pkt = try bolt.quic.writeStream(&packet, 2, 0, body[0..setup_n], false);
+    _ = bind.onPacket(alice_conn, packet[0..setup_pkt], &out);
+    var bob_path_buf: [320]u8 = undefined;
+    const bob_path = std.fmt.bufPrint(&bob_path_buf, "/demo?t={s}", .{bob}) catch unreachable;
+    const bob_setup_n = try moq_message.writeSetup(&body, .{ .authority = "127.0.0.1", .path = bob_path });
+    const bob_setup_pkt = try bolt.quic.writeStream(&packet, 2, 0, body[0..bob_setup_n], false);
+    _ = bind.onPacket(bob_conn, packet[0..bob_setup_pkt], &out);
+
+    const pub_n = try moq_message.writePublish(&body, 1, &.{ "demo", "alice" }, "camera", 1);
+    const pub_pkt = try bolt.quic.writeStream(&packet, 0, 0, body[0..pub_n], false);
+    _ = bind.onPacket(alice_conn, packet[0..pub_pkt], &out);
+    const alias = trackAlias("camera").?;
+    const sub_n = try moq_message.writeSubscribe(&body, 1, &.{ "demo", "alice" }, "camera", null);
+    const sub_pkt = try bolt.quic.writeStream(&packet, 0, 0, body[0..sub_n], false);
+    _ = bind.onPacket(bob_conn, packet[0..sub_pkt], &out);
+
+    var encoded: [64]u8 = undefined;
+    const enc_n = try moq_object.writeSubgroup(&encoded, alias, 1, 0, "idr");
+    const obj_pkt = try bolt.quic.writeStream(&packet, 6, 0, encoded[0..enc_n], true);
+    bob_conn.send_len = 0;
+    _ = bind.onPacket(alice_conn, packet[0..obj_pkt], &out);
+    var got: [128]u8 = undefined;
+    const got_n = collectObject(bob_conn.send_buf[0..bob_conn.send_len], &got);
+    const idr = try moq_object.readSubgroup(got[0..got_n]);
+    try std.testing.expectEqualStrings("idr", idr.payload);
+
+    const stop = [_]u8{ 0x05, 0x00, 0x00 };
+    _ = bind.onPacket(bob_conn, &stop, &out);
+    const late_n = try moq_object.writeSubgroup(&encoded, alias, 1, 1, "late");
+    const late_pkt = try bolt.quic.writeStream(&packet, 10, 0, encoded[0..late_n], true);
+    bob_conn.send_len = 0;
+    _ = bind.onPacket(alice_conn, packet[0..late_pkt], &out);
+    try std.testing.expectEqual(@as(u16, 0), bob_conn.send_len);
+    try std.testing.expect(trackAlias("camera") != null);
+}
+
+test "RESET_STREAM on the publish stream drops the track" {
+    const gpa = std.testing.allocator;
+    try boot(gpa, "dev", "127.0.0.1", 8080);
+    defer shutdown();
+    bind.install(quicHooks());
+
+    var scratch: [512]u8 = undefined;
+    const api = [_]bolt.Header{.{ .name = "authorization", .value = "Bearer dev" }};
+    _ = call(&scratch, .POST, "/v1/rooms", &api, "{\"name\":\"demo\"}");
+    const minted = call(&scratch, .POST, "/v1/token", &api, "{\"room\":\"demo\",\"identity\":\"alice\"}");
+    var tok: [256]u8 = undefined;
+    const token = jsonString(minted.body, "token", &tok).?;
+    const alice_conn = try bolt.quic.create(gpa);
+    defer bolt.quic.destroy(gpa, alice_conn);
+    alice_conn.used = true;
+    alice_conn.local_cid = .{ 10, 0, 0, 0, 0, 0, 0, 10 };
+
+    const moq_message = @import("moq/message.zig");
+    var body: [400]u8 = undefined;
+    var packet: [512]u8 = undefined;
+    var out: [256]u8 = undefined;
+    var path: [320]u8 = undefined;
+    const alice_path = std.fmt.bufPrint(&path, "/demo?t={s}", .{token}) catch unreachable;
+    const setup_n = try moq_message.writeSetup(&body, .{ .authority = "127.0.0.1", .path = alice_path });
+    const setup_pkt = try bolt.quic.writeStream(&packet, 2, 0, body[0..setup_n], false);
+    _ = bind.onPacket(alice_conn, packet[0..setup_pkt], &out);
+    const pub_n = try moq_message.writePublish(&body, 1, &.{ "demo", "alice" }, "camera", 1);
+    const pub_pkt = try bolt.quic.writeStream(&packet, 0, 0, body[0..pub_n], false);
+    _ = bind.onPacket(alice_conn, packet[0..pub_pkt], &out);
+    try std.testing.expect(trackAlias("camera") != null);
+
+    const reset = [_]u8{ 0x04, 0x00, 0x00, 0x00 };
+    _ = bind.onPacket(alice_conn, &reset, &out);
+    try std.testing.expect(trackAlias("camera") == null);
+}
+
+test "DELETE subscribe stops delivery and leaves the track published" {
+    const gpa = std.testing.allocator;
+    try boot(gpa, "dev", "127.0.0.1", 8080);
+    defer shutdown();
+
+    var scratch: [512]u8 = undefined;
+    const api = [_]bolt.Header{.{ .name = "authorization", .value = "Bearer dev" }};
+    _ = call(&scratch, .POST, "/v1/rooms", &api, "{\"name\":\"demo\"}");
+    const alice_http = call(&scratch, .POST, "/v1/token", &api, "{\"room\":\"demo\",\"identity\":\"alice\"}");
+    var alice_tok: [256]u8 = undefined;
+    const alice = jsonString(alice_http.body, "token", &alice_tok).?;
+    const bob_http = call(&scratch, .POST, "/v1/token", &api, "{\"room\":\"demo\",\"identity\":\"bob\",\"publish\":false}");
+    var bob_tok: [256]u8 = undefined;
+    const bob = jsonString(bob_http.body, "token", &bob_tok).?;
+    var alice_auth_buf: [300]u8 = undefined;
+    var bob_auth_buf: [300]u8 = undefined;
+    const alice_auth = std.fmt.bufPrint(&alice_auth_buf, "Bearer {s}", .{alice}) catch unreachable;
+    const bob_auth = std.fmt.bufPrint(&bob_auth_buf, "Bearer {s}", .{bob}) catch unreachable;
+    const alice_h = [_]bolt.Header{.{ .name = "authorization", .value = alice_auth }};
+    const bob_h = [_]bolt.Header{.{ .name = "authorization", .value = bob_auth }};
+    try std.testing.expectEqual(@as(u16, 200), call(&scratch, .POST, "/v1/rooms/demo/join", &alice_h, "").status);
+    try std.testing.expectEqual(@as(u16, 200), call(&scratch, .POST, "/v1/rooms/demo/join", &bob_h, "").status);
+    try std.testing.expectEqual(@as(u16, 200), call(&scratch, .POST, "/v1/rooms/demo/tracks", &alice_h, "{\"track\":\"camera\"}").status);
+    try std.testing.expectEqual(@as(u16, 200), call(&scratch, .POST, "/v1/rooms/demo/subscribe", &bob_h, "{\"publisher\":\"alice\",\"track\":\"camera\"}").status);
+    try std.testing.expectEqual(@as(u16, 200), call(&scratch, .POST, "/v1/rooms/demo/objects?track=camera&group=1&object=0", &alice_h, "idr").status);
+    const moq_object = @import("moq/object.zig");
+    const got = call(&scratch, .GET, "/v1/rooms/demo/poll", &bob_h, "");
+    const idr = try moq_object.readSubgroup(got.body);
+    try std.testing.expectEqualStrings("idr", idr.payload);
+
+    const dropped = call(&scratch, .DELETE, "/v1/rooms/demo/subscribe", &bob_h, "{\"publisher\":\"alice\",\"track\":\"camera\"}");
+    try std.testing.expectEqual(@as(u16, 200), dropped.status);
+    try std.testing.expectEqual(@as(u16, 200), call(&scratch, .POST, "/v1/rooms/demo/objects?track=camera&group=1&object=1", &alice_h, "late").status);
+    try std.testing.expectEqual(@as(u16, 204), call(&scratch, .GET, "/v1/rooms/demo/poll", &bob_h, "").status);
+    const room = call(&scratch, .GET, "/v1/rooms/demo", &api, "");
+    try std.testing.expect(std.mem.indexOf(u8, room.body, "\"camera\"") != null);
+    try std.testing.expectEqual(@as(u16, 404), call(&scratch, .DELETE, "/v1/rooms/demo/subscribe", &bob_h, "{\"publisher\":\"alice\",\"track\":\"camera\"}").status);
+}
+
+test "a catalog update waits behind a large object that is still sending" {
+    const gpa = std.testing.allocator;
+    try boot(gpa, "dev", "127.0.0.1", 8080);
+    defer shutdown();
+    bind.install(quicHooks());
+
+    var scratch: [512]u8 = undefined;
+    const api = [_]bolt.Header{.{ .name = "authorization", .value = "Bearer dev" }};
+    _ = call(&scratch, .POST, "/v1/rooms", &api, "{\"name\":\"demo\"}");
+    const alice_http = call(&scratch, .POST, "/v1/token", &api, "{\"room\":\"demo\",\"identity\":\"alice\"}");
+    var alice_tok: [256]u8 = undefined;
+    const alice = jsonString(alice_http.body, "token", &alice_tok).?;
+    const bob_http = call(&scratch, .POST, "/v1/token", &api, "{\"room\":\"demo\",\"identity\":\"bob\",\"publish\":false}");
+    var bob_tok: [256]u8 = undefined;
+    const bob = jsonString(bob_http.body, "token", &bob_tok).?;
+
+    const alice_conn = try bolt.quic.create(gpa);
+    defer bolt.quic.destroy(gpa, alice_conn);
+    alice_conn.used = true;
+    alice_conn.local_cid = .{ 11, 0, 0, 0, 0, 0, 0, 11 };
+    const bob_conn = try bolt.quic.create(gpa);
+    defer bolt.quic.destroy(gpa, bob_conn);
+    bob_conn.used = true;
+    bob_conn.local_cid = .{ 12, 0, 0, 0, 0, 0, 0, 12 };
+
+    const moq_message = @import("moq/message.zig");
+    const moq_object = @import("moq/object.zig");
+    var body: [512]u8 = undefined;
+    var packet: [512]u8 = undefined;
+    var out: [512]u8 = undefined;
+    var path: [320]u8 = undefined;
+    const alice_path = std.fmt.bufPrint(&path, "/demo?t={s}", .{alice}) catch unreachable;
+    const setup_n = try moq_message.writeSetup(&body, .{ .authority = "127.0.0.1", .path = alice_path });
+    const setup_pkt = try bolt.quic.writeStream(&packet, 2, 0, body[0..setup_n], false);
+    _ = bind.onPacket(alice_conn, packet[0..setup_pkt], &out);
+    var bob_path_buf: [320]u8 = undefined;
+    const bob_path = std.fmt.bufPrint(&bob_path_buf, "/demo?t={s}", .{bob}) catch unreachable;
+    const bob_setup_n = try moq_message.writeSetup(&body, .{ .authority = "127.0.0.1", .path = bob_path });
+    const bob_setup_pkt = try bolt.quic.writeStream(&packet, 2, 0, body[0..bob_setup_n], false);
+    _ = bind.onPacket(bob_conn, packet[0..bob_setup_pkt], &out);
+
+    const cat_n = try moq_message.writeSubscribe(&body, 1, &.{ "demo", "room" }, "catalog", null);
+    const cat_pkt = try bolt.quic.writeStream(&packet, 0, 0, body[0..cat_n], false);
+    _ = bind.onPacket(bob_conn, packet[0..cat_pkt], &out);
+    const cam_pub = try moq_message.writePublish(&body, 1, &.{ "demo", "alice" }, "camera", 1);
+    const cam_pkt = try bolt.quic.writeStream(&packet, 0, 0, body[0..cam_pub], false);
+    _ = bind.onPacket(alice_conn, packet[0..cam_pkt], &out);
+    bob_conn.send_len = 0;
+
+    const sub_n = try moq_message.writeSubscribe(&body, 2, &.{ "demo", "alice" }, "camera", null);
+    const sub_pkt = try bolt.quic.writeStream(&packet, 4, 0, body[0..sub_n], false);
+    _ = bind.onPacket(bob_conn, packet[0..sub_pkt], &out);
+    const alias = trackAlias("camera").?;
+
+    var big: [2000]u8 = undefined;
+    @memset(&big, 'y');
+    var big_wire: [2064]u8 = undefined;
+    const big_n = try moq_object.writeSubgroup(&big_wire, alias, 1, 0, &big);
+    var big_pkt: [2200]u8 = undefined;
+    const big_pkt_n = try bolt.quic.writeStream(&big_pkt, 6, 0, big_wire[0..big_n], true);
+    _ = bind.onPacket(alice_conn, big_pkt[0..big_pkt_n], &out);
+
+    const Bag = struct {
+        ids: [4]u64 = .{0} ** 4,
+        lens: [4]usize = .{0} ** 4,
+        bufs: [4][2200]u8 = undefined,
+        n: usize = 0,
+
+        fn see(ctx: *anyopaque, slice: bolt.quic.StreamSlice) void {
+            if (slice.id % 4 != 3 or slice.id == 3) return;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            var i: usize = 0;
+            while (i < self.n) : (i += 1) {
+                if (self.ids[i] == slice.id) break;
+            } else {
+                if (self.n == self.ids.len) return;
+                self.ids[self.n] = slice.id;
+                self.lens[self.n] = 0;
+                i = self.n;
+                self.n += 1;
+            }
+            if (self.lens[i] + slice.data.len > self.bufs[i].len) return;
+            @memcpy(self.bufs[i][self.lens[i]..][0..slice.data.len], slice.data);
+            self.lens[i] += slice.data.len;
+        }
+
+        fn add(self: *@This(), frames: []const u8) void {
+            bolt.quic.readStreams(frames, self, see);
+        }
+    };
+    var bag: Bag = .{};
+    bag.add(bob_conn.send_buf[0..bob_conn.send_len]);
+
+    const mic_pub = try moq_message.writePublish(&body, 2, &.{ "demo", "alice" }, "mic", 2);
+    const mic_pkt = try bolt.quic.writeStream(&packet, 4, 0, body[0..mic_pub], false);
+    _ = bind.onPacket(alice_conn, packet[0..mic_pkt], &out);
+
+    var pulls: u8 = 0;
+    while (pulls < 6) : (pulls += 1) {
+        bob_conn.send_len = 0;
+        _ = bind.onPacket(bob_conn, &.{0x01}, &out);
+        bag.add(bob_conn.send_buf[0..bob_conn.send_len]);
+        var saw_media = false;
+        var saw_catalog = false;
+        var i: usize = 0;
+        while (i < bag.n) : (i += 1) {
+            const got = moq_object.readSubgroup(bag.bufs[i][0..bag.lens[i]]) catch continue;
+            if (got.payload.len == 2000 and std.mem.allEqual(u8, got.payload, 'y')) saw_media = true;
+            if (std.mem.indexOf(u8, got.payload, "alice/mic\n") != null) saw_catalog = true;
+        }
+        if (saw_media and saw_catalog) break;
+    }
+    var saw_media = false;
+    var saw_catalog = false;
+    var i: usize = 0;
+    while (i < bag.n) : (i += 1) {
+        const got = moq_object.readSubgroup(bag.bufs[i][0..bag.lens[i]]) catch continue;
+        if (got.payload.len == 2000 and std.mem.allEqual(u8, got.payload, 'y')) saw_media = true;
+        if (std.mem.indexOf(u8, got.payload, "alice/mic\n") != null) saw_catalog = true;
+    }
+    try std.testing.expect(saw_media);
+    try std.testing.expect(saw_catalog);
+}
+
+test "a late moq subscriber receives the current group from its first object" {
+    const gpa = std.testing.allocator;
+    try boot(gpa, "dev", "127.0.0.1", 8080);
+    defer shutdown();
+    bind.install(quicHooks());
+
+    var scratch: [512]u8 = undefined;
+    const api = [_]bolt.Header{.{ .name = "authorization", .value = "Bearer dev" }};
+    _ = call(&scratch, .POST, "/v1/rooms", &api, "{\"name\":\"demo\"}");
+    const alice_http = call(&scratch, .POST, "/v1/token", &api, "{\"room\":\"demo\",\"identity\":\"alice\"}");
+    var alice_tok: [256]u8 = undefined;
+    const alice = jsonString(alice_http.body, "token", &alice_tok).?;
+    const bob_http = call(&scratch, .POST, "/v1/token", &api, "{\"room\":\"demo\",\"identity\":\"bob\",\"publish\":false}");
+    var bob_tok: [256]u8 = undefined;
+    const bob = jsonString(bob_http.body, "token", &bob_tok).?;
+
+    const alice_conn = try bolt.quic.create(gpa);
+    defer bolt.quic.destroy(gpa, alice_conn);
+    alice_conn.used = true;
+    alice_conn.local_cid = .{ 13, 0, 0, 0, 0, 0, 0, 13 };
+    const bob_conn = try bolt.quic.create(gpa);
+    defer bolt.quic.destroy(gpa, bob_conn);
+    bob_conn.used = true;
+    bob_conn.local_cid = .{ 14, 0, 0, 0, 0, 0, 0, 14 };
+
+    const moq_message = @import("moq/message.zig");
+    const moq_object = @import("moq/object.zig");
+    var body: [512]u8 = undefined;
+    var packet: [512]u8 = undefined;
+    var out: [1024]u8 = undefined;
+    var path: [320]u8 = undefined;
+    const alice_path = std.fmt.bufPrint(&path, "/demo?t={s}", .{alice}) catch unreachable;
+    const setup_n = try moq_message.writeSetup(&body, .{ .authority = "127.0.0.1", .path = alice_path });
+    const setup_pkt = try bolt.quic.writeStream(&packet, 2, 0, body[0..setup_n], false);
+    _ = bind.onPacket(alice_conn, packet[0..setup_pkt], &out);
+    var bob_path_buf: [320]u8 = undefined;
+    const bob_path = std.fmt.bufPrint(&bob_path_buf, "/demo?t={s}", .{bob}) catch unreachable;
+    const bob_setup_n = try moq_message.writeSetup(&body, .{ .authority = "127.0.0.1", .path = bob_path });
+    const bob_setup_pkt = try bolt.quic.writeStream(&packet, 2, 0, body[0..bob_setup_n], false);
+    _ = bind.onPacket(bob_conn, packet[0..bob_setup_pkt], &out);
+
+    const pub_n = try moq_message.writePublish(&body, 1, &.{ "demo", "alice" }, "camera", 1);
+    const pub_pkt = try bolt.quic.writeStream(&packet, 0, 0, body[0..pub_n], false);
+    _ = bind.onPacket(alice_conn, packet[0..pub_pkt], &out);
+    const alias = trackAlias("camera").?;
+
+    var encoded: [64]u8 = undefined;
+    const key_n = try moq_object.writeSubgroup(&encoded, alias, 4, 0, "key");
+    const key_pkt = try bolt.quic.writeStream(&packet, 6, 0, encoded[0..key_n], true);
+    _ = bind.onPacket(alice_conn, packet[0..key_pkt], &out);
+    const delta_n = try moq_object.writeSubgroup(&encoded, alias, 4, 1, "delta");
+    const delta_pkt = try bolt.quic.writeStream(&packet, 10, 0, encoded[0..delta_n], true);
+    _ = bind.onPacket(alice_conn, packet[0..delta_pkt], &out);
+
+    const sub_n = try moq_message.writeSubscribeGroup(&body, 1, &.{ "demo", "alice" }, "camera");
+    const sub_pkt = try bolt.quic.writeStream(&packet, 0, 0, body[0..sub_n], false);
+    bob_conn.send_len = 0;
+    const sub_reply = bind.onPacket(bob_conn, packet[0..sub_pkt], &out);
+
+    var ok_buf: [128]u8 = undefined;
+    const ok_n = collectStream(out[0..sub_reply], 0, &ok_buf);
+    const ok_msg = try moq_message.readMessage(ok_buf[0..ok_n]);
+    const ok = try moq_message.readSubscribeOk(ok_msg.body);
+    try std.testing.expectEqual(@as(u64, 4), ok.largest.?.group);
+    try std.testing.expectEqual(@as(u64, 1), ok.largest.?.object);
+
+    var key_buf: [64]u8 = undefined;
+    const key_got = collectObject(out[0..sub_reply], &key_buf);
+    const key = try moq_object.readSubgroup(key_buf[0..key_got]);
+    try std.testing.expectEqualStrings("key", key.payload);
+
+    var delta_buf: [64]u8 = undefined;
+    const delta_got = collectObject(bob_conn.send_buf[0..bob_conn.send_len], &delta_buf);
+    const delta = try moq_object.readSubgroup(delta_buf[0..delta_got]);
+    try std.testing.expectEqualStrings("delta", delta.payload);
+
+    const live_n = try moq_object.writeSubgroup(&encoded, alias, 4, 2, "live");
+    const live_pkt = try bolt.quic.writeStream(&packet, 14, 0, encoded[0..live_n], true);
+    bob_conn.send_len = 0;
+    _ = bind.onPacket(alice_conn, packet[0..live_pkt], &out);
+    var live_buf: [64]u8 = undefined;
+    const live_got = collectObject(bob_conn.send_buf[0..bob_conn.send_len], &live_buf);
+    const live = try moq_object.readSubgroup(live_buf[0..live_got]);
+    try std.testing.expectEqualStrings("live", live.payload);
+}
+
+test "GET /v1/rooms lists the rooms" {
+    const gpa = std.testing.allocator;
+    try boot(gpa, "dev", "127.0.0.1", 8080);
+    defer shutdown();
+    var scratch: [512]u8 = undefined;
+    const api = [_]bolt.Header{.{ .name = "authorization", .value = "Bearer dev" }};
+    try std.testing.expectEqual(@as(u16, 401), call(&scratch, .GET, "/v1/rooms", &.{}, "").status);
+    const empty = call(&scratch, .GET, "/v1/rooms", &api, "");
+    try std.testing.expectEqual(@as(u16, 200), empty.status);
+    try std.testing.expectEqualStrings("{\"rooms\":[]}", empty.body);
+    _ = call(&scratch, .POST, "/v1/rooms", &api, "{\"name\":\"demo\"}");
+    _ = call(&scratch, .POST, "/v1/rooms", &api, "{\"name\":\"live\"}");
+    const listed = call(&scratch, .GET, "/v1/rooms", &api, "");
+    try std.testing.expect(std.mem.indexOf(u8, listed.body, "\"demo\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed.body, "\"live\"") != null);
+    _ = call(&scratch, .DELETE, "/v1/rooms/demo", &api, "");
+    const left = call(&scratch, .GET, "/v1/rooms", &api, "");
+    try std.testing.expect(std.mem.indexOf(u8, left.body, "demo") == null);
+    try std.testing.expect(std.mem.indexOf(u8, left.body, "\"live\"") != null);
+}
+
+test "an unknown track returns request error and a setup token joins" {
+    const gpa = std.testing.allocator;
+    try boot(gpa, "dev", "127.0.0.1", 8080);
+    defer shutdown();
+    bind.install(quicHooks());
+
+    var scratch: [512]u8 = undefined;
+    const api = [_]bolt.Header{.{ .name = "authorization", .value = "Bearer dev" }};
+    _ = call(&scratch, .POST, "/v1/rooms", &api, "{\"name\":\"demo\"}");
+    const alice_http = call(&scratch, .POST, "/v1/token", &api, "{\"room\":\"demo\",\"identity\":\"alice\"}");
+    var alice_tok: [256]u8 = undefined;
+    const alice = jsonString(alice_http.body, "token", &alice_tok).?;
+    const bob_http = call(&scratch, .POST, "/v1/token", &api, "{\"room\":\"demo\",\"identity\":\"bob\",\"publish\":false}");
+    var bob_tok: [256]u8 = undefined;
+    const bob = jsonString(bob_http.body, "token", &bob_tok).?;
+
+    const alice_conn = try bolt.quic.create(gpa);
+    defer bolt.quic.destroy(gpa, alice_conn);
+    alice_conn.used = true;
+    alice_conn.local_cid = .{ 15, 0, 0, 0, 0, 0, 0, 15 };
+    const bob_conn = try bolt.quic.create(gpa);
+    defer bolt.quic.destroy(gpa, bob_conn);
+    bob_conn.used = true;
+    bob_conn.local_cid = .{ 16, 0, 0, 0, 0, 0, 0, 16 };
+
+    const moq_message = @import("moq/message.zig");
+    var body: [700]u8 = undefined;
+    var packet: [800]u8 = undefined;
+    var out: [512]u8 = undefined;
+
+    const setup_n = try moq_message.writeSetup(&body, .{ .authority = "127.0.0.1", .path = "/demo", .token = alice });
+    const setup_pkt = try bolt.quic.writeStream(&packet, 2, 0, body[0..setup_n], false);
+    try std.testing.expect(bind.onPacket(alice_conn, packet[0..setup_pkt], &out) > 0);
+    const pub_n = try moq_message.writePublish(&body, 1, &.{ "demo", "alice" }, "camera", 1);
+    const pub_pkt = try bolt.quic.writeStream(&packet, 0, 0, body[0..pub_n], false);
+    _ = bind.onPacket(alice_conn, packet[0..pub_pkt], &out);
+    try std.testing.expect(trackAlias("camera") != null);
+
+    var bob_path: [320]u8 = undefined;
+    const bob_path_s = std.fmt.bufPrint(&bob_path, "/demo?t={s}", .{bob}) catch unreachable;
+    const bob_setup_n = try moq_message.writeSetup(&body, .{ .authority = "127.0.0.1", .path = bob_path_s });
+    const bob_setup_pkt = try bolt.quic.writeStream(&packet, 2, 0, body[0..bob_setup_n], false);
+    _ = bind.onPacket(bob_conn, packet[0..bob_setup_pkt], &out);
+    const sub_n = try moq_message.writeSubscribe(&body, 1, &.{ "demo", "alice" }, "missing", null);
+    const sub_pkt = try bolt.quic.writeStream(&packet, 0, 0, body[0..sub_n], false);
+    const sub_reply = bind.onPacket(bob_conn, packet[0..sub_pkt], &out);
+    var err_buf: [128]u8 = undefined;
+    const err_n = collectStream(out[0..sub_reply], 0, &err_buf);
+    const err_msg = try moq_message.readMessage(err_buf[0..err_n]);
+    try std.testing.expectEqual(moq_message.request_error_type, err_msg.type_id);
+    const err = try moq_message.readRequestError(err_msg.body);
+    try std.testing.expectEqual(moq_message.err_does_not_exist, err.code);
+
+    bind.goaway();
+    var bye_buf: [64]u8 = undefined;
+    const bye_n = collectStream(alice_conn.send_buf[0..alice_conn.send_len], 3, &bye_buf);
+    const bye_msg = try moq_message.readMessage(bye_buf[0..bye_n]);
+    try std.testing.expectEqual(moq_message.goaway_type, bye_msg.type_id);
+    const bye = try moq_message.readGoaway(bye_msg.body);
+    try std.testing.expectEqual(@as(usize, 0), bye.uri.len);
+    try std.testing.expectEqual(@as(u64, 0), bye.timeout_ms);
+}
+
+test "a layer datagram stays a datagram and does not cross layers" {
+    const gpa = std.testing.allocator;
+    try boot(gpa, "dev", "127.0.0.1", 8080);
+    defer shutdown();
+    bind.install(quicHooks());
+
+    var scratch: [512]u8 = undefined;
+    const api = [_]bolt.Header{.{ .name = "authorization", .value = "Bearer dev" }};
+    _ = call(&scratch, .POST, "/v1/rooms", &api, "{\"name\":\"demo\"}");
+    const alice_http = call(&scratch, .POST, "/v1/token", &api, "{\"room\":\"demo\",\"identity\":\"alice\"}");
+    var alice_tok: [256]u8 = undefined;
+    const alice = jsonString(alice_http.body, "token", &alice_tok).?;
+    const bob_http = call(&scratch, .POST, "/v1/token", &api, "{\"room\":\"demo\",\"identity\":\"bob\",\"publish\":false}");
+    var bob_tok: [256]u8 = undefined;
+    const bob = jsonString(bob_http.body, "token", &bob_tok).?;
+    var bob_auth_buf: [300]u8 = undefined;
+    const bob_auth = std.fmt.bufPrint(&bob_auth_buf, "Bearer {s}", .{bob}) catch unreachable;
+    const bob_h = [_]bolt.Header{.{ .name = "authorization", .value = bob_auth }};
+    try std.testing.expectEqual(@as(u16, 200), call(&scratch, .POST, "/v1/rooms/demo/join", &bob_h, "").status);
+
+    const alice_conn = try bolt.quic.create(gpa);
+    defer bolt.quic.destroy(gpa, alice_conn);
+    alice_conn.used = true;
+    alice_conn.local_cid = .{ 17, 0, 0, 0, 0, 0, 0, 17 };
+    const bob_conn = try bolt.quic.create(gpa);
+    defer bolt.quic.destroy(gpa, bob_conn);
+    bob_conn.used = true;
+    bob_conn.local_cid = .{ 18, 0, 0, 0, 0, 0, 0, 18 };
+
+    const moq_message = @import("moq/message.zig");
+    const moq_object = @import("moq/object.zig");
+    var body: [512]u8 = undefined;
+    var packet: [512]u8 = undefined;
+    var out: [512]u8 = undefined;
+    var path: [320]u8 = undefined;
+    const alice_path = std.fmt.bufPrint(&path, "/demo?t={s}", .{alice}) catch unreachable;
+    const setup_n = try moq_message.writeSetup(&body, .{ .authority = "127.0.0.1", .path = alice_path });
+    const setup_pkt = try bolt.quic.writeStream(&packet, 2, 0, body[0..setup_n], false);
+    _ = bind.onPacket(alice_conn, packet[0..setup_pkt], &out);
+    var bob_path_buf: [320]u8 = undefined;
+    const bob_path = std.fmt.bufPrint(&bob_path_buf, "/demo?t={s}", .{bob}) catch unreachable;
+    const bob_setup_n = try moq_message.writeSetup(&body, .{ .authority = "127.0.0.1", .path = bob_path });
+    const bob_setup_pkt = try bolt.quic.writeStream(&packet, 2, 0, body[0..bob_setup_n], false);
+    _ = bind.onPacket(bob_conn, packet[0..bob_setup_pkt], &out);
+
+    const low_n = try moq_message.writePublish(&body, 1, &.{ "demo", "alice" }, "camera/low", 1);
+    const low_pkt = try bolt.quic.writeStream(&packet, 0, 0, body[0..low_n], false);
+    _ = bind.onPacket(alice_conn, packet[0..low_pkt], &out);
+    const high_n = try moq_message.writePublish(&body, 2, &.{ "demo", "alice" }, "camera/high", 2);
+    const high_pkt = try bolt.quic.writeStream(&packet, 4, 0, body[0..high_n], false);
+    _ = bind.onPacket(alice_conn, packet[0..high_pkt], &out);
+    const low_alias = trackAlias("camera/low").?;
+    const high_alias = trackAlias("camera/high").?;
+    try std.testing.expect(low_alias != high_alias);
+
+    try std.testing.expectEqual(@as(u16, 200), call(&scratch, .POST, "/v1/rooms/demo/subscribe", &bob_h, "{\"publisher\":\"room\",\"track\":\"catalog\"}").status);
+    const moq_listed = call(&scratch, .GET, "/v1/rooms/demo/poll", &bob_h, "");
+    const listed = try moq_object.readSubgroup(moq_listed.body);
+    try std.testing.expect(std.mem.indexOf(u8, listed.payload, "alice/camera/low\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed.payload, "alice/camera/high\n") != null);
+
+    const sub_n = try moq_message.writeSubscribe(&body, 1, &.{ "demo", "alice" }, "camera/low", null);
+    const sub_pkt = try bolt.quic.writeStream(&packet, 0, 0, body[0..sub_n], false);
+    _ = bind.onPacket(bob_conn, packet[0..sub_pkt], &out);
+
+    var dgram_body: [32]u8 = undefined;
+    const low_obj = try moq_object.writeDatagram(&dgram_body, low_alias, 1, 0, "lo");
+    var dgram_pkt: [64]u8 = undefined;
+    dgram_pkt[0] = 0x31;
+    const low_len = try bolt.quic.writeVarint(dgram_pkt[1..], low_obj);
+    @memcpy(dgram_pkt[1 + low_len ..][0..low_obj], dgram_body[0..low_obj]);
+    bob_conn.send_len = 0;
+    _ = bind.onPacket(alice_conn, dgram_pkt[0 .. 1 + low_len + low_obj], &out);
+    const lo_wire = takeDatagram(bob_conn.send_buf[0..bob_conn.send_len]).?;
+    const lo = try moq_object.readDatagram(lo_wire);
+    try std.testing.expectEqualStrings("lo", lo.payload);
+
+    const high_obj = try moq_object.writeDatagram(&dgram_body, high_alias, 1, 0, "hi");
+    const high_len = try bolt.quic.writeVarint(dgram_pkt[1..], high_obj);
+    @memcpy(dgram_pkt[1 + high_len ..][0..high_obj], dgram_body[0..high_obj]);
+    bob_conn.send_len = 0;
+    _ = bind.onPacket(alice_conn, dgram_pkt[0 .. 1 + high_len + high_obj], &out);
+    try std.testing.expectEqual(@as(u16, 0), bob_conn.send_len);
+}
+
+test "a room cap rejects the next participant" {
+    const gpa = std.testing.allocator;
+    try boot(gpa, "dev", "127.0.0.1", 8080);
+    defer shutdown();
+    var scratch: [512]u8 = undefined;
+    const api = [_]bolt.Header{.{ .name = "authorization", .value = "Bearer dev" }};
+    const created = call(&scratch, .POST, "/v1/rooms", &api, "{\"name\":\"demo\",\"max\":1}");
+    try std.testing.expectEqual(@as(u16, 200), created.status);
+    try std.testing.expect(std.mem.indexOf(u8, created.body, "\"max\":1") != null);
+    const alice_http = call(&scratch, .POST, "/v1/token", &api, "{\"room\":\"demo\",\"identity\":\"alice\"}");
+    var alice_tok: [256]u8 = undefined;
+    const alice = jsonString(alice_http.body, "token", &alice_tok).?;
+    const bob_http = call(&scratch, .POST, "/v1/token", &api, "{\"room\":\"demo\",\"identity\":\"bob\"}");
+    var bob_tok: [256]u8 = undefined;
+    const bob = jsonString(bob_http.body, "token", &bob_tok).?;
+    var alice_auth_buf: [300]u8 = undefined;
+    var bob_auth_buf: [300]u8 = undefined;
+    const alice_auth = std.fmt.bufPrint(&alice_auth_buf, "Bearer {s}", .{alice}) catch unreachable;
+    const bob_auth = std.fmt.bufPrint(&bob_auth_buf, "Bearer {s}", .{bob}) catch unreachable;
+    const alice_h = [_]bolt.Header{.{ .name = "authorization", .value = alice_auth }};
+    const bob_h = [_]bolt.Header{.{ .name = "authorization", .value = bob_auth }};
+    try std.testing.expectEqual(@as(u16, 200), call(&scratch, .POST, "/v1/rooms/demo/join", &alice_h, "").status);
+    try std.testing.expectEqual(@as(u16, 200), call(&scratch, .POST, "/v1/rooms/demo/join", &alice_h, "").status);
+    try std.testing.expectEqual(@as(u16, 503), call(&scratch, .POST, "/v1/rooms/demo/join", &bob_h, "").status);
+    const snap = call(&scratch, .GET, "/v1/metrics", &api, "");
+    try std.testing.expectEqual(@as(u16, 200), snap.status);
+    try std.testing.expect(std.mem.indexOf(u8, snap.body, "\"rooms\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap.body, "\"participants\":1") != null);
+    try std.testing.expectEqual(@as(u16, 401), call(&scratch, .GET, "/v1/metrics", &.{}, "").status);
+}
+
+test "metrics count stored objects, dropped sends, and datagrams" {
+    const gpa = std.testing.allocator;
+    try boot(gpa, "dev", "127.0.0.1", 8080);
+    defer shutdown();
+    bind.install(quicHooks());
+
+    var scratch: [512]u8 = undefined;
+    const api = [_]bolt.Header{.{ .name = "authorization", .value = "Bearer dev" }};
+    _ = call(&scratch, .POST, "/v1/rooms", &api, "{\"name\":\"demo\"}");
+    const alice_http = call(&scratch, .POST, "/v1/token", &api, "{\"room\":\"demo\",\"identity\":\"alice\"}");
+    var alice_tok: [256]u8 = undefined;
+    const alice = jsonString(alice_http.body, "token", &alice_tok).?;
+    const bob_http = call(&scratch, .POST, "/v1/token", &api, "{\"room\":\"demo\",\"identity\":\"bob\",\"publish\":false}");
+    var bob_tok: [256]u8 = undefined;
+    const bob = jsonString(bob_http.body, "token", &bob_tok).?;
+
+    const alice_conn = try bolt.quic.create(gpa);
+    defer bolt.quic.destroy(gpa, alice_conn);
+    alice_conn.used = true;
+    alice_conn.local_cid = .{ 19, 0, 0, 0, 0, 0, 0, 19 };
+    const bob_conn = try bolt.quic.create(gpa);
+    defer bolt.quic.destroy(gpa, bob_conn);
+    bob_conn.used = true;
+    bob_conn.local_cid = .{ 20, 0, 0, 0, 0, 0, 0, 20 };
+
+    const moq_message = @import("moq/message.zig");
+    const moq_object = @import("moq/object.zig");
+    var body: [400]u8 = undefined;
+    var packet: [256]u8 = undefined;
+    var out: [256]u8 = undefined;
+    var path: [320]u8 = undefined;
+    const alice_path = std.fmt.bufPrint(&path, "/demo?t={s}", .{alice}) catch unreachable;
+    const setup_n = try moq_message.writeSetup(&body, .{ .authority = "127.0.0.1", .path = alice_path });
+    const setup_pkt = try bolt.quic.writeStream(&packet, 2, 0, body[0..setup_n], false);
+    _ = bind.onPacket(alice_conn, packet[0..setup_pkt], &out);
+    var bob_path_buf: [320]u8 = undefined;
+    const bob_path = std.fmt.bufPrint(&bob_path_buf, "/demo?t={s}", .{bob}) catch unreachable;
+    const bob_setup_n = try moq_message.writeSetup(&body, .{ .authority = "127.0.0.1", .path = bob_path });
+    const bob_setup_pkt = try bolt.quic.writeStream(&packet, 2, 0, body[0..bob_setup_n], false);
+    _ = bind.onPacket(bob_conn, packet[0..bob_setup_pkt], &out);
+
+    const pub_n = try moq_message.writePublish(&body, 1, &.{ "demo", "alice" }, "camera", 1);
+    const pub_pkt = try bolt.quic.writeStream(&packet, 0, 0, body[0..pub_n], false);
+    _ = bind.onPacket(alice_conn, packet[0..pub_pkt], &out);
+    const alias = trackAlias("camera").?;
+    const sub_n = try moq_message.writeSubscribe(&body, 1, &.{ "demo", "alice" }, "camera", null);
+    const sub_pkt = try bolt.quic.writeStream(&packet, 0, 0, body[0..sub_n], false);
+    _ = bind.onPacket(bob_conn, packet[0..sub_pkt], &out);
+
+    var burst: [512]u8 = undefined;
+    var used: usize = 0;
+    const labels = [_][]const u8{ "a", "b", "c", "d", "e" };
+    for (labels, 0..) |label, i| {
+        var encoded: [32]u8 = undefined;
+        const n = try moq_object.writeSubgroup(&encoded, alias, 1, @intCast(i), label);
+        var frame: [64]u8 = undefined;
+        const framed = try bolt.quic.writeStream(&frame, 6 + @as(u64, i) * 4, 0, encoded[0..n], true);
+        @memcpy(burst[used..][0..framed], frame[0..framed]);
+        used += framed;
+    }
+    _ = bind.onPacket(alice_conn, burst[0..used], &out);
+
+    var dgram_body: [32]u8 = undefined;
+    const dgram_n = try moq_object.writeDatagram(&dgram_body, alias, 2, 0, "z");
+    var dgram_pkt: [64]u8 = undefined;
+    dgram_pkt[0] = 0x31;
+    const len_n = try bolt.quic.writeVarint(dgram_pkt[1..], dgram_n);
+    @memcpy(dgram_pkt[1 + len_n ..][0..dgram_n], dgram_body[0..dgram_n]);
+    _ = bind.onPacket(alice_conn, dgram_pkt[0 .. 1 + len_n + dgram_n], &out);
+
+    const snap = call(&scratch, .GET, "/v1/metrics", &api, "");
+    try std.testing.expect(std.mem.indexOf(u8, snap.body, "\"dropped\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap.body, "\"datagrams\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap.body, "\"tracks\":1") != null);
+    try std.testing.expect(hub.relay.objects >= 6);
 }

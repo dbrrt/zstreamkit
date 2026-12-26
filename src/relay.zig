@@ -26,6 +26,7 @@ const Notice = struct {
     track: u16 = 0,
     slot: u8 = 0,
     gen: u32 = 0,
+    origin: bool = false,
 };
 
 const Session = struct {
@@ -60,23 +61,42 @@ const Track = struct {
     write_at: u8 = 0,
     publish_len: u16 = 0,
     publish_bytes: [512]u8 = [_]u8{0} ** 512,
+    origin_set: bool = false,
+    origin_len: u32 = 0,
+    origin_group: u64 = 0,
+    origin_object: u64 = 0,
+    origin_gen: u32 = 0,
+    largest_set: bool = false,
+    largest_group: u64 = 0,
+    largest_object: u64 = 0,
 };
 
 pub const Relay = struct {
     sessions: [max_sessions]Session = [_]Session{.{}} ** max_sessions,
     tracks: [max_tracks]Track = [_]Track{.{}} ** max_tracks,
     next_alias: u64 = 1,
+    objects: u64 = 0,
     arena: []u8 = &.{},
+    /// First object of the current group, one slot per track, outside the ring.
+    origin: []u8 = &.{},
 
     pub fn alloc(self: *Relay, gpa: std.mem.Allocator) !void {
         if (self.arena.len != 0) return;
         self.arena = try gpa.alloc(u8, max_tracks * ring * slot_size);
+        errdefer {
+            gpa.free(self.arena);
+            self.arena = &.{};
+        }
+        self.origin = try gpa.alloc(u8, max_tracks * slot_size);
         @memset(self.arena, 0);
+        @memset(self.origin, 0);
     }
 
     pub fn deinit(self: *Relay, gpa: std.mem.Allocator) void {
         if (self.arena.len != 0) gpa.free(self.arena);
+        if (self.origin.len != 0) gpa.free(self.origin);
         self.arena = &.{};
+        self.origin = &.{};
     }
 
     pub fn openSession(self: *Relay, room_name: []const u8, identity: []const u8, can_publish: bool, can_subscribe: bool) Error!u32 {
@@ -127,7 +147,7 @@ pub const Relay = struct {
     }
 
     pub fn publishTrack(self: *Relay, session: u32, track_name: []const u8) Error!u16 {
-        try validName(track_name);
+        try validTrack(track_name);
         const owner = try self.take(session);
         if (!owner.can_publish) return error.Forbidden;
         if (self.find(owner.room[0..owner.room_len], owner.identity[0..owner.identity_len], track_name)) |idx| {
@@ -157,7 +177,7 @@ pub const Relay = struct {
         return error.Full;
     }
 
-    pub fn subscribe(self: *Relay, session: u32, publisher: []const u8, track_name: []const u8) Error!u16 {
+    pub fn subscribe(self: *Relay, session: u32, publisher: []const u8, track_name: []const u8, filter: message.SubscribeFilter) Error!u16 {
         const sub = try self.take(session);
         if (!sub.can_subscribe) return error.Forbidden;
         const idx = self.find(sub.room[0..sub.room_len], publisher, track_name) orelse return error.NotFound;
@@ -169,8 +189,31 @@ pub const Relay = struct {
         if (track.sub_count == max_subs) return error.Full;
         track.subs[track.sub_count] = session;
         track.sub_count += 1;
-        if (latest(track)) |slot| self.push(session, idx, slot);
+        switch (filter) {
+            .latest => if (latest(track)) |slot| self.push(session, idx, slot),
+            .current_group => self.pushGroup(session, idx),
+        }
         return idx;
+    }
+
+    pub fn unsubscribe(self: *Relay, session: u32, publisher: []const u8, track_name: []const u8) Error!void {
+        const sub = try self.take(session);
+        if (!sub.can_subscribe) return error.Forbidden;
+        const idx = self.find(sub.room[0..sub.room_len], publisher, track_name) orelse return error.NotFound;
+        const track = &self.tracks[idx];
+        var n: u8 = 0;
+        var found = false;
+        var s: u8 = 0;
+        while (s < track.sub_count) : (s += 1) {
+            if (track.subs[s] == session) {
+                found = true;
+                continue;
+            }
+            track.subs[n] = track.subs[s];
+            n += 1;
+        }
+        if (!found) return error.NotFound;
+        track.sub_count = n;
     }
 
     pub fn writePayload(self: *Relay, session: u32, track_index: u16, group: u64, object_id: u64, payload: []const u8) Error!void {
@@ -187,6 +230,9 @@ pub const Relay = struct {
         track.slot_gen[slot] +%= 1;
         if (track.slot_gen[slot] == 0) track.slot_gen[slot] = 1;
         track.write_at = (slot + 1) % ring;
+        self.noteOrigin(track, track_index, group, object_id, mem[0..n]);
+        noteLargest(track, group, object_id);
+        self.objects +%= 1;
         var s: u8 = 0;
         while (s < track.sub_count) : (s += 1) self.push(track.subs[s], track_index, slot);
     }
@@ -205,7 +251,21 @@ pub const Relay = struct {
             const note = sub.notes[sub.tail];
             sub.tail = (sub.tail + 1) % inbox;
             const track = &self.tracks[note.track];
-            if (!track.used or track.slot_gen[note.slot] != note.gen) continue;
+            if (!track.used) continue;
+            if (note.origin) {
+                if (!track.origin_set or track.origin_gen != note.gen) continue;
+                if (track.origin_len > dst.len) return error.NoSpace;
+                const len = track.origin_len;
+                @memcpy(dst[0..len], self.originSlice(note.track)[0..len]);
+                return .{
+                    .track = note.track,
+                    .group = track.origin_group,
+                    .object_id = track.origin_object,
+                    .name = track.name[0..track.name_len],
+                    .wire = dst[0..len],
+                };
+            }
+            if (track.slot_gen[note.slot] != note.gen) continue;
             const len = track.slot_len[note.slot];
             if (len > dst.len) return error.NoSpace;
             @memcpy(dst[0..len], self.slotSlice(note.track, note.slot)[0..len]);
@@ -233,6 +293,50 @@ pub const Relay = struct {
             if (track.used and track.owner == session and track.alias == alias) return i;
         }
         return null;
+    }
+
+    pub fn largest(self: *const Relay, track: u16) ?message.Location {
+        if (track >= max_tracks or !self.tracks[track].used or !self.tracks[track].largest_set) return null;
+        return .{ .group = self.tracks[track].largest_group, .object = self.tracks[track].largest_object };
+    }
+
+    pub fn copyOrigin(self: *Relay, track: u16, dst: []u8) ?[]u8 {
+        if (track >= max_tracks or !self.tracks[track].used or !self.tracks[track].origin_set or self.origin.len == 0) return null;
+        const len = self.tracks[track].origin_len;
+        if (len > dst.len) return null;
+        @memcpy(dst[0..len], self.originSlice(track)[0..len]);
+        return dst[0..len];
+    }
+
+    /// Ring slots of the current group that follow its first object, in object-id order.
+    pub fn groupTail(self: *const Relay, track_index: u16, index: u8) ?u8 {
+        if (track_index >= max_tracks) return null;
+        const track = &self.tracks[track_index];
+        if (!track.used or !track.origin_set) return null;
+        var slots: [ring]u8 = undefined;
+        var n: u8 = 0;
+        var s: u8 = 0;
+        while (s < ring) : (s += 1) {
+            if (track.slot_gen[s] == 0) continue;
+            if (track.slot_group[s] != track.origin_group) continue;
+            if (track.slot_object[s] <= track.origin_object) continue;
+            var at: u8 = 0;
+            while (at < n and track.slot_object[slots[at]] <= track.slot_object[s]) : (at += 1) {}
+            var shift = n;
+            while (shift > at) : (shift -= 1) slots[shift] = slots[shift - 1];
+            slots[at] = s;
+            n += 1;
+        }
+        if (index >= n) return null;
+        return slots[index];
+    }
+
+    pub fn copySlot(self: *Relay, track: u16, slot: u8, dst: []u8) ?[]u8 {
+        if (track >= max_tracks or slot >= ring or !self.tracks[track].used or self.tracks[track].slot_gen[slot] == 0) return null;
+        const len = self.tracks[track].slot_len[slot];
+        if (len > dst.len) return null;
+        @memcpy(dst[0..len], self.slotSlice(track, slot)[0..len]);
+        return dst[0..len];
     }
 
     pub fn copyLatest(self: *Relay, track: u16, dst: []u8) ?[]u8 {
@@ -284,6 +388,18 @@ pub const Relay = struct {
     }
 
     fn push(self: *Relay, session: u32, track_index: u16, slot: u8) void {
+        self.pushNote(session, track_index, slot, false, self.tracks[track_index].slot_gen[slot]);
+    }
+
+    fn pushGroup(self: *Relay, session: u32, track_index: u16) void {
+        const track = &self.tracks[track_index];
+        if (!track.origin_set) return;
+        self.pushNote(session, track_index, 0, true, track.origin_gen);
+        var n: u8 = 0;
+        while (self.groupTail(track_index, n)) |slot| : (n += 1) self.push(session, track_index, slot);
+    }
+
+    fn pushNote(self: *Relay, session: u32, track_index: u16, slot: u8, origin_note: bool, gen: u32) void {
         const sub = &self.sessions[session];
         if (!sub.used) return;
         const next = (sub.head + 1) % inbox;
@@ -291,9 +407,27 @@ pub const Relay = struct {
         sub.notes[sub.head] = .{
             .track = track_index,
             .slot = slot,
-            .gen = self.tracks[track_index].slot_gen[slot],
+            .gen = gen,
+            .origin = origin_note,
         };
         sub.head = next;
+    }
+
+    fn noteOrigin(self: *Relay, track: *Track, track_index: u16, group: u64, object_id: u64, encoded: []const u8) void {
+        const replace = !track.origin_set or group > track.origin_group or (group == track.origin_group and object_id < track.origin_object);
+        if (!replace or self.origin.len == 0 or encoded.len > slot_size) return;
+        @memcpy(self.originSlice(track_index)[0..encoded.len], encoded);
+        track.origin_len = @intCast(encoded.len);
+        track.origin_group = group;
+        track.origin_object = object_id;
+        track.origin_gen +%= 1;
+        if (track.origin_gen == 0) track.origin_gen = 1;
+        track.origin_set = true;
+    }
+
+    fn originSlice(self: *Relay, track_index: u16) []u8 {
+        const off = @as(usize, track_index) * slot_size;
+        return self.origin[off..][0..slot_size];
     }
 
     fn slotSlice(self: *Relay, track_index: u16, slot: u8) []u8 {
@@ -301,6 +435,16 @@ pub const Relay = struct {
         return self.arena[off..][0..slot_size];
     }
 };
+
+fn noteLargest(track: *Track, group: u64, object_id: u64) void {
+    if (track.largest_set) {
+        if (group < track.largest_group) return;
+        if (group == track.largest_group and object_id <= track.largest_object) return;
+    }
+    track.largest_set = true;
+    track.largest_group = group;
+    track.largest_object = object_id;
+}
 
 fn latest(track: *const Track) ?u8 {
     var any = false;
@@ -314,9 +458,20 @@ fn latest(track: *const Track) ?u8 {
 pub fn validName(name: []const u8) Error!void {
     if (name.len == 0 or name.len > name_max) return error.Name;
     for (name) |c| {
-        const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '-';
-        if (!ok) return error.Name;
+        if (!nameChar(c)) return error.Name;
     }
+}
+
+/// A track is a name, or a name and one layer: `camera/low`.
+pub fn validTrack(name: []const u8) Error!void {
+    const slash = std.mem.indexOfScalar(u8, name, '/') orelse return validName(name);
+    if (std.mem.indexOfScalar(u8, name[slash + 1 ..], '/') != null) return error.Name;
+    try validName(name[0..slash]);
+    try validName(name[slash + 1 ..]);
+}
+
+fn nameChar(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '-';
 }
 
 fn copyName(dst: *[name_max]u8, len: *u8, src: []const u8) void {
@@ -339,7 +494,7 @@ test "a subscriber receives the publisher's subgroup object" {
     const camera = try relay.publishTrack(alice, "camera");
     try relay.writePayload(alice, camera, 2, 0, "idr");
 
-    const joined = try relay.subscribe(bob, "alice", "camera");
+    const joined = try relay.subscribe(bob, "alice", "camera", .latest);
     try std.testing.expectEqual(camera, joined);
 
     var buf: [128]u8 = undefined;
@@ -355,9 +510,47 @@ test "a subscriber receives the publisher's subgroup object" {
     try std.testing.expectEqualStrings("alice", view.fields[1]);
 
     const late = try relay.openSession("demo", "cara", false, true);
-    _ = try relay.subscribe(late, "alice", "camera");
+    _ = try relay.subscribe(late, "alice", "camera", .latest);
     const again = (try relay.poll(late, &buf)).?;
     try std.testing.expectEqualStrings("idr", (try object.readSubgroup(again.wire)).payload);
 
     try std.testing.expectError(error.Forbidden, relay.publishTrack(bob, "mic"));
+}
+
+test "current group subscribe starts at the first object" {
+    const gpa = std.testing.allocator;
+    var relay: Relay = .{};
+    try relay.alloc(gpa);
+    defer relay.deinit(gpa);
+
+    const alice = try relay.openSession("demo", "alice", true, true);
+    const bob = try relay.openSession("demo", "bob", false, true);
+    const cara = try relay.openSession("demo", "cara", false, true);
+    const camera = try relay.publishTrack(alice, "camera");
+    try relay.writePayload(alice, camera, 4, 0, "key");
+    try relay.writePayload(alice, camera, 4, 1, "delta");
+    try relay.writePayload(alice, camera, 4, 2, "more");
+    const loc = relay.largest(camera).?;
+    try std.testing.expectEqual(@as(u64, 4), loc.group);
+    try std.testing.expectEqual(@as(u64, 2), loc.object);
+
+    _ = try relay.subscribe(bob, "alice", "camera", .current_group);
+    var buf: [128]u8 = undefined;
+    const key = (try relay.poll(bob, &buf)).?;
+    try std.testing.expectEqualStrings("key", (try object.readSubgroup(key.wire)).payload);
+    const delta = (try relay.poll(bob, &buf)).?;
+    try std.testing.expectEqualStrings("delta", (try object.readSubgroup(delta.wire)).payload);
+    const more = (try relay.poll(bob, &buf)).?;
+    try std.testing.expectEqualStrings("more", (try object.readSubgroup(more.wire)).payload);
+
+    _ = try relay.subscribe(cara, "alice", "camera", .latest);
+    const only = (try relay.poll(cara, &buf)).?;
+    try std.testing.expectEqualStrings("more", (try object.readSubgroup(only.wire)).payload);
+    try std.testing.expect((try relay.poll(cara, &buf)) == null);
+
+    try relay.writePayload(alice, camera, 4, 3, "live");
+    const live = (try relay.poll(bob, &buf)).?;
+    try std.testing.expectEqualStrings("live", (try object.readSubgroup(live.wire)).payload);
+    const cara_live = (try relay.poll(cara, &buf)).?;
+    try std.testing.expectEqualStrings("live", (try object.readSubgroup(cara_live.wire)).payload);
 }

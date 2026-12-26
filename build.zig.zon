@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
         .bolt = .{
-            .url = "git+https://github.com/dbrrt/bolt.git#9f4cd02097b8281035c3870633c8d958f3004eed",
-            .hash = "bolt-0.0.3-l9dcs1t1DADy6jfeKgwJ_dEQx5J1MNux9sLzGcOfMyok",
+            .url = "git+https://github.com/dbrrt/bolt.git#a85fd0d54838827d6085df06de9086de7db15754",
+            .hash = "bolt-0.0.3-l9dcs0x6DACkeHwvxqCsJySPgUGFb194cWg7c0F6ny3C",
         },
     },
     .paths = .{

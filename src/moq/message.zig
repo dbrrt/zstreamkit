@@ -13,6 +13,7 @@ pub const publish_done_type: u64 = 0x0B;
 pub const publish_type: u64 = 0x1D;
 
 pub const path_option: u64 = 0x01;
+pub const authorization_option: u64 = 0x03;
 pub const max_auth_cache_option: u64 = 0x04;
 pub const authority_option: u64 = 0x05;
 pub const max_filter_ranges_option: u64 = 0x06;
@@ -21,8 +22,19 @@ pub const max_request_updates_option: u64 = 0x08;
 pub const max_control_message_size_option: u64 = 0x0A;
 
 pub const subscriber_priority_param: u64 = 0x20;
+pub const location_filter_param: u64 = 0x21;
 pub const expires_param: u64 = 0x08;
 pub const largest_object_param: u64 = 0x09;
+
+/// What a new subscriber receives from objects already published.
+/// `latest` is the default. `current_group` is LOCATION_FILTER 0x01 with StartGroup 1.
+pub const SubscribeFilter = enum { latest, current_group };
+
+pub const err_internal: u64 = 0x0;
+pub const err_unauthorized: u64 = 0x1;
+pub const err_unavailable: u64 = 0xA;
+pub const err_does_not_exist: u64 = 0x10;
+pub const err_malformed_track: u64 = 0x12;
 
 pub const implementation_name = "zstreamkit/0.1";
 pub const default_max_control: u64 = 65535;
@@ -64,18 +76,25 @@ pub const Setup = struct {
     max_filter_ranges: u64 = 0,
     max_auth_cache: u64 = 0,
     max_control_message_size: u64 = default_max_control,
-    /// A server SETUP must not carry PATH or AUTHORITY.
+    /// Join token carried as an AUTHORIZATION TOKEN option, Alias Type USE_VALUE.
+    token: []const u8 = "",
+    /// A server SETUP must not carry PATH, AUTHORITY, or a token.
     server: bool = false,
 };
 
 pub fn writeSetup(dst: []u8, setup: Setup) Error!usize {
-    if (setup.server and (setup.path.len != 0 or setup.authority.len != 0)) return error.Malformed;
+    if (setup.server and (setup.path.len != 0 or setup.authority.len != 0 or setup.token.len != 0)) return error.Malformed;
     if (setup.max_control_message_size < default_max_control) return error.Malformed;
-    var body: [2048]u8 = undefined;
+    var body: [4096]u8 = undefined;
     var n: usize = 0;
     var prev: u64 = 0;
     if (!setup.server and setup.path.len != 0) {
         n += try wire.writeKvpBytes(body[n..], &prev, path_option, setup.path);
+    }
+    if (!setup.server and setup.token.len != 0) {
+        var raw: [768]u8 = undefined;
+        const tn = try writeToken(&raw, setup.token);
+        n += try wire.writeKvpBytes(body[n..], &prev, authorization_option, raw[0..tn]);
     }
     if (setup.max_auth_cache != 0) {
         n += try wire.writeKvpInt(body[n..], &prev, max_auth_cache_option, setup.max_auth_cache);
@@ -106,6 +125,7 @@ pub const SetupView = struct {
     max_filter_ranges: u64 = 0,
     max_auth_cache: u64 = 0,
     max_control_message_size: u64 = default_max_control,
+    token: []const u8 = "",
 };
 
 pub fn readSetup(body: []const u8, from_server: bool) Error!SetupView {
@@ -119,6 +139,11 @@ pub fn readSetup(body: []const u8, from_server: bool) Error!SetupView {
                 if (!kvp.odd) return error.Malformed;
                 if (from_server) return error.Malformed;
                 view.path = kvp.bytes;
+            },
+            authorization_option => {
+                if (!kvp.odd) return error.Malformed;
+                if (from_server) return error.Malformed;
+                view.token = try readToken(kvp.bytes);
             },
             authority_option => {
                 if (!kvp.odd) return error.Malformed;
@@ -149,6 +174,7 @@ pub const TrackView = struct {
     track: []const u8 = "",
     alias: u64 = 0,
     priority: ?u64 = null,
+    filter: SubscribeFilter = .latest,
     properties: []const u8 = &.{},
 };
 
@@ -179,14 +205,24 @@ fn writeParamCount(dst: []u8, priority: ?u64) Error!usize {
     return n;
 }
 
-fn readParams(buf: []const u8, pos: *usize, priority: *?u64) Error!void {
+fn readParams(buf: []const u8, pos: *usize, priority: *?u64, filter: *SubscribeFilter) Error!void {
     const count = try wire.readVi(buf, pos);
     var prev: u64 = 0;
     var i: u64 = 0;
     while (i < count) : (i += 1) {
         const kvp = try wire.readKvp(buf, pos, &prev);
         if (kvp.type_id == subscriber_priority_param) priority.* = kvp.int;
+        if (kvp.type_id == location_filter_param and kvp.odd) filter.* = readLocationFilter(kvp.bytes);
     }
+}
+
+fn readLocationFilter(bytes: []const u8) SubscribeFilter {
+    var pos: usize = 0;
+    const kind = wire.readVi(bytes, &pos) catch return .latest;
+    if (kind != 0x01) return .latest;
+    const start = wire.readVi(bytes, &pos) catch return .latest;
+    if (start == 1) return .current_group;
+    return .latest;
 }
 
 pub fn writeSubscribe(dst: []u8, request_id: u64, fields: []const []const u8, track: []const u8, priority: ?u64) Error!usize {
@@ -197,12 +233,29 @@ pub fn writeSubscribe(dst: []u8, request_id: u64, fields: []const []const u8, tr
     return frame(dst, subscribe_type, body[0..n]);
 }
 
+/// LOCATION_FILTER relative start 1: the first object of the current group, then the live tail.
+pub fn writeSubscribeGroup(dst: []u8, request_id: u64, fields: []const []const u8, track: []const u8) Error!usize {
+    var body: [2048]u8 = undefined;
+    var n = try wire.writeVi(&body, request_id);
+    n += try writeTrackName(body[n..], fields, track);
+    var filt: [16]u8 = undefined;
+    var fnn = try wire.writeVi(&filt, 0x01);
+    fnn += try wire.writeVi(filt[fnn..], 1);
+    var param: [32]u8 = undefined;
+    var pn = try wire.writeVi(&param, 1);
+    var prev: u64 = 0;
+    pn += try wire.writeKvpBytes(param[pn..], &prev, location_filter_param, filt[0..fnn]);
+    @memcpy(body[n..][0..pn], param[0..pn]);
+    n += pn;
+    return frame(dst, subscribe_type, body[0..n]);
+}
+
 pub fn readSubscribe(body: []const u8) Error!TrackView {
     var pos: usize = 0;
     const request_id = try wire.readVi(body, &pos);
     var view = try readTrackName(body, &pos);
     view.request_id = request_id;
-    try readParams(body, &pos, &view.priority);
+    try readParams(body, &pos, &view.priority, &view.filter);
     if (pos != body.len) return error.Malformed;
     return view;
 }
@@ -275,7 +328,7 @@ pub fn readPublish(body: []const u8) Error!TrackView {
     var view = try readTrackName(body, &pos);
     view.request_id = request_id;
     view.alias = try wire.readVi(body, &pos);
-    try readParams(body, &pos, &view.priority);
+    try readParams(body, &pos, &view.priority, &view.filter);
     view.properties = body[pos..];
     return view;
 }
@@ -338,6 +391,30 @@ pub fn writeGoaway(dst: []u8, uri: []const u8, timeout_ms: u64) Error!usize {
     return frame(dst, goaway_type, body[0..n]);
 }
 
+pub fn readGoaway(body: []const u8) Error!struct { uri: []const u8, timeout_ms: u64 } {
+    var pos: usize = 0;
+    const uri = try wire.readBytes(body, &pos, 8192);
+    const timeout_ms = try wire.readVi(body, &pos);
+    if (pos != body.len) return error.Malformed;
+    return .{ .uri = uri, .timeout_ms = timeout_ms };
+}
+
+fn writeToken(dst: []u8, value: []const u8) Error!usize {
+    var n = try wire.writeVi(dst, 0x03);
+    n += try wire.writeVi(dst[n..], 0);
+    if (dst.len - n < value.len) return error.NoSpace;
+    @memcpy(dst[n..][0..value.len], value);
+    return n + value.len;
+}
+
+fn readToken(bytes: []const u8) Error![]const u8 {
+    var pos: usize = 0;
+    const alias = try wire.readVi(bytes, &pos);
+    if (alias != 0x03) return error.Malformed;
+    _ = try wire.readVi(bytes, &pos);
+    return bytes[pos..];
+}
+
 test "client and server SETUP round-trip" {
     var buf: [512]u8 = undefined;
     const cn = try writeSetup(&buf, .{
@@ -356,6 +433,11 @@ test "client and server SETUP round-trip" {
     const server = try readSetup(server_msg.body, true);
     try std.testing.expectEqual(@as(usize, 0), server.path.len);
     try std.testing.expectEqualStrings(implementation_name, server.implementation);
+    const tokened = try writeSetup(&buf, .{ .authority = "127.0.0.1", .path = "/demo", .token = "zsk1.abc" });
+    const token_msg = try readMessage(buf[0..tokened]);
+    const with_token = try readSetup(token_msg.body, false);
+    try std.testing.expectEqualStrings("/demo", with_token.path);
+    try std.testing.expectEqualStrings("zsk1.abc", with_token.token);
     try std.testing.expectError(error.Malformed, writeSetup(&buf, .{
         .server = true,
         .path = "/demo",
@@ -374,6 +456,12 @@ test "SUBSCRIBE and PUBLISH round-trip a room track" {
     try std.testing.expectEqualStrings("alice", sub.fields[1]);
     try std.testing.expectEqualStrings("camera", sub.track);
     try std.testing.expectEqual(@as(u64, 2), sub.priority.?);
+    try std.testing.expectEqual(SubscribeFilter.latest, sub.filter);
+
+    const gn = try writeSubscribeGroup(&buf, 8, &fields, "camera");
+    const group_msg = try readMessage(buf[0..gn]);
+    const grouped = try readSubscribe(group_msg.body);
+    try std.testing.expectEqual(SubscribeFilter.current_group, grouped.filter);
 
     const pn = try writePublish(&buf, 4, &fields, "camera", 9);
     const pub_msg = try readMessage(buf[0..pn]);
