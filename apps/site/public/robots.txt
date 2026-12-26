@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://dbrrt.github.io/zstreamkit/sitemap-index.xml
+Sitemap: https://dbrrt.github.io/zstreamkit/docs/sitemap.xml

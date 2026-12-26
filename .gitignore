@@ -1,3 +1,8 @@
 .zig-cache/
 zig-out/
 zig-pkg/
+apps/site/node_modules/
+apps/site/dist/
+apps/site/.astro/
+.openmint/
+docs/.openmint/
