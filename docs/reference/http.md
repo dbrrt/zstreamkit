@@ -5,7 +5,9 @@ icon: route
 order: 90
 ---
 
-`GET /v1` lists the routes. `GET /v1/health` needs no token.
+`GET /` serves the room page. `GET /v1` lists the routes. `GET /v1/health` needs no token.
+
+The relay answers browser calls with `access-control-allow-origin: *`. A poll exposes `x-moq-track`, `x-moq-group`, and `x-moq-object`.
 
 ## API key
 

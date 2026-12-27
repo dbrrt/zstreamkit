@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>zstreamkit room</title>
+    <meta name="description" content="Send a live object through a zstreamkit room from this page." />
+    <link rel="stylesheet" href="/room.css" />
+    <style>
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: var(--room-paper);
+        color: var(--room-ink);
+        font-family: Inter, "Segoe UI", sans-serif;
+      }
+      .shell { width: min(980px, calc(100% - 2rem)); margin: 0 auto; padding: 1.4rem 0 2.4rem; }
+      .top { display: flex; justify-content: space-between; gap: 1rem; align-items: baseline; margin-bottom: 1rem; }
+      .top a { color: var(--room-accent); }
+      h1 { margin: 0; font-size: 1.45rem; letter-spacing: -0.03em; }
+      .lede { margin: 0.35rem 0 1rem; color: var(--room-soft); }
+    </style>
+  </head>
+  <body>
+    <div class="shell">
+      <div class="top">
+        <h1>zstreamkit room</h1>
+        <a href="https://dbrrt.github.io/zstreamkit/demo/">Open on the docs site</a>
+      </div>
+      <p class="lede">This page talks to the relay that served it. A second machine on the same network can open this address too.</p>
+      <div class="room" data-room-app>
+        <div class="room-bar">
+          <div class="room-fields">
+            <label>Relay <input data-relay type="url" autocomplete="off" /></label>
+            <label>API key <input data-key type="password" value="zstreamkit-dev" autocomplete="off" /></label>
+            <label>Room <input data-room value="demo" autocomplete="off" /></label>
+          </div>
+          <div class="room-actions">
+            <button type="button" data-connect>Connect</button>
+            <button type="button" class="quiet" data-start>Start room</button>
+            <button type="button" class="quiet" data-leave>Leave</button>
+          </div>
+          <div class="room-status"><span class="room-dot" data-dot></span><span data-status>Idle</span></div>
+          <p class="room-note" data-note></p>
+        </div>
+        <div class="room-host">
+          <div class="room-grid">
+            <section class="room-seat">
+              <h2>alice publishes</h2>
+              <p class="room-meta">POST an object on track camera.</p>
+              <div class="room-feed" data-sent><p class="empty">Nothing sent yet.</p></div>
+              <label>Message <textarea data-message maxlength="16000">hello from the browser</textarea></label>
+              <button type="button" data-send>Send object</button>
+            </section>
+            <section class="room-seat">
+              <h2>bob polls</h2>
+              <p class="room-meta">GET the next subgroup bytes.</p>
+              <div class="room-feed" data-recv><p class="empty">Waiting for an object.</p></div>
+              <p class="room-meta">Catalog</p>
+              <div class="room-feed" data-catalog><p class="empty">No publisher yet.</p></div>
+            </section>
+          </div>
+          <div class="room-invite">
+            <h2>Invite another browser</h2>
+            <p class="room-note">Mint a token and open the link on a second tab or a second machine.</p>
+            <div class="room-invite-row">
+              <input data-invite-url type="text" readonly placeholder="Start the room, then mint an invite." />
+              <button type="button" data-invite>Mint invite</button>
+              <button type="button" class="quiet" data-copy-invite>Copy</button>
+            </div>
+          </div>
+        </div>
+        <div class="room-guest">
+          <div class="room-bar">
+            <p class="room-note">Joining as <strong data-guest-name></strong>.</p>
+            <button type="button" data-guest-join>Join this room</button>
+          </div>
+          <div class="room-grid">
+            <section class="room-seat">
+              <h2>You publish</h2>
+              <div class="room-feed" data-guest-sent><p class="empty">Nothing sent yet.</p></div>
+              <label>Message <textarea data-guest-message maxlength="16000">hello from another browser</textarea></label>
+              <button type="button" data-guest-send>Send object</button>
+            </section>
+            <section class="room-seat">
+              <h2>You poll</h2>
+              <div class="room-feed" data-guest-recv><p class="empty">Waiting for an object.</p></div>
+            </section>
+          </div>
+        </div>
+        <div class="room-log">
+          <h2>Network</h2>
+          <ol data-log></ol>
+        </div>
+      </div>
+    </div>
+    <script src="/room.js"></script>
+  </body>
+</html>

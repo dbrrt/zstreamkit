@@ -84,6 +84,8 @@ pub const Config = struct {
 pub fn start(config: Config) !void {
     try boot(std.heap.page_allocator, config.api_key, config.address, config.port);
     var limits: bolt.Limits = .{};
+    // Browser preflight is OPTIONS. Room deletes are DELETE. Both need the extended method set.
+    limits.allow_extended_methods = true;
     if (config.http3) {
         if (config.cert_pem.len == 0 or config.key_pem.len == 0) return error.Crypto;
         limits.http3 = true;
@@ -356,6 +358,7 @@ fn unlock() void {
 fn cors(req: *const bolt.Request, resp: *bolt.Response, next: bolt.Next) void {
     resp.setHeader("access-control-allow-origin", "*") catch {};
     resp.setHeader("access-control-allow-headers", "authorization, content-type") catch {};
+    resp.setHeader("access-control-expose-headers", "content-type, x-moq-track, x-moq-group, x-moq-object") catch {};
     if (req.method == .OPTIONS) {
         resp.setHeader("access-control-allow-methods", "GET, POST, DELETE, OPTIONS") catch {};
         resp.status = 204;
@@ -365,6 +368,24 @@ fn cors(req: *const bolt.Request, resp: *bolt.Response, next: bolt.Next) void {
     next(req, resp);
 }
 
+const demo_html = @embedFile("demo/index.html");
+const demo_js = @embedFile("demo/room.js");
+const demo_css = @embedFile("demo/room.css");
+
+fn demoPage(_: *const bolt.Request, resp: *bolt.Response, _: *const bolt.Params) void {
+    resp.html(demo_html) catch {};
+}
+
+fn demoScript(_: *const bolt.Request, resp: *bolt.Response, _: *const bolt.Params) void {
+    resp.setHeader("content-type", "text/javascript; charset=utf-8") catch {};
+    resp.body = demo_js;
+}
+
+fn demoStyle(_: *const bolt.Request, resp: *bolt.Response, _: *const bolt.Params) void {
+    resp.setHeader("content-type", "text/css; charset=utf-8") catch {};
+    resp.body = demo_css;
+}
+
 const index_body =
     "{\"name\":\"zstreamkit\",\"moq\":\"draft-23\",\"alpn\":\"moqt-23\"," ++
     "\"routes\":[\"GET /v1/health\",\"GET /v1/metrics\",\"GET /v1/rooms\",\"POST /v1/rooms\",\"POST /v1/token\"," ++
@@ -372,7 +393,7 @@ const index_body =
     "\"POST /v1/rooms/:name/subscribe\",\"DELETE /v1/rooms/:name/subscribe\"," ++
     "\"POST /v1/rooms/:name/objects\"," ++
     "\"GET /v1/rooms/:name/poll\",\"POST /v1/rooms/:name/leave\"," ++
-    "\"DELETE /v1/rooms/:name/tracks/:track\"]}";
+    "\"DELETE /v1/rooms/:name/tracks/:track\",\"GET /\"]}";
 
 fn index(_: *const bolt.Request, resp: *bolt.Response, _: *const bolt.Params) void {
     resp.setHeader("content-type", "application/json") catch {};
@@ -726,6 +747,11 @@ fn poll(req: *const bolt.Request, resp: *bolt.Response, params: *const bolt.Para
 }
 
 const Web = bolt.App(&.{cors}, &.{
+    bolt.Route.get("/", demoPage),
+    bolt.Route.get("/demo", demoPage),
+    bolt.Route.get("/demo/", demoPage),
+    bolt.Route.get("/room.js", demoScript),
+    bolt.Route.get("/room.css", demoStyle),
     bolt.Route.get("/v1", index),
     bolt.Route.get("/v1/health", health),
     bolt.Route.get("/v1/metrics", metrics),
@@ -1113,6 +1139,40 @@ fn call(scratch: []u8, method: bolt.Method, target: []const u8, headers: []const
     };
     Web.handler(&req, &resp);
     return resp;
+}
+
+fn headerOf(resp: bolt.Response, name: []const u8) ?[]const u8 {
+    for (resp.headers_buf[0..resp.headers_len]) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
+    }
+    return null;
+}
+
+test "browser clients can call the room api" {
+    const gpa = std.testing.allocator;
+    try boot(gpa, "dev", "127.0.0.1", 8080);
+    defer shutdown();
+
+    var scratch: [512]u8 = undefined;
+    const preflight = call(&scratch, .OPTIONS, "/v1/health", &.{}, "");
+    try std.testing.expectEqual(@as(u16, 204), preflight.status);
+    try std.testing.expectEqualStrings("*", headerOf(preflight, "access-control-allow-origin").?);
+    try std.testing.expect(std.mem.indexOf(u8, headerOf(preflight, "access-control-allow-headers").?, "authorization") != null);
+
+    const health_got = call(&scratch, .GET, "/v1/health", &.{}, "");
+    try std.testing.expectEqual(@as(u16, 200), health_got.status);
+    try std.testing.expectEqualStrings("*", headerOf(health_got, "access-control-allow-origin").?);
+    const exposed = headerOf(health_got, "access-control-expose-headers").?;
+    try std.testing.expect(std.mem.indexOf(u8, exposed, "x-moq-track") != null);
+    try std.testing.expect(std.mem.indexOf(u8, exposed, "x-moq-group") != null);
+    try std.testing.expect(std.mem.indexOf(u8, exposed, "x-moq-object") != null);
+
+    const page = call(&scratch, .GET, "/", &.{}, "");
+    try std.testing.expectEqual(@as(u16, 200), page.status);
+    try std.testing.expect(std.mem.indexOf(u8, page.body, "room.js") != null);
+    const script = call(&scratch, .GET, "/room.js", &.{}, "");
+    try std.testing.expectEqual(@as(u16, 200), script.status);
+    try std.testing.expect(script.body.len > 0);
 }
 
 test "room api fans a subgroup object out to a subscriber" {

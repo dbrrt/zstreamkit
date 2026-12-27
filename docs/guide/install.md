@@ -20,13 +20,13 @@ cd zstreamkit
 zig build -Doptimize=ReleaseSafe
 ```
 
-The binary is `zig-out/bin/zstreamkit`. `zig build run` starts it on `127.0.0.1:8080`.
+The binary is `zig-out/bin/zstreamkit`. `zig build run` starts it on `127.0.0.1:8080`. Open `/` on that address, or the [demo](https://dbrrt.github.io/zstreamkit/demo/), to use the room from a browser.
 
 ## Flags
 
 | Flag | What it does |
 | --- | --- |
-| `--addr` | Listen address. Default `127.0.0.1` |
+| `--addr` | Listen address. Default `127.0.0.1`. Use `0.0.0.0` to accept another machine |
 | `--port` | Listen port. Default `8080` |
 | `--api-key` | Room API key. Default `zstreamkit-dev` |
 | `--http3` | Serve HTTP/3 and `moqt-23` on that port |

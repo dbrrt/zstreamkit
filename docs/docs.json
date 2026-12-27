@@ -34,7 +34,7 @@
         "groups": [
           {
             "group": "Getting started",
-            "pages": ["index", "guide/install", "guide/rooms", "guide/publish"]
+            "pages": ["index", "guide/install", "guide/demo", "guide/rooms", "guide/publish"]
           },
           {
             "group": "Sessions",

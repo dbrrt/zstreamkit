@@ -10,6 +10,7 @@
 
 <p align="center">
   <a href="https://dbrrt.github.io/zstreamkit/docs/">Docs</a> ·
+  <a href="https://dbrrt.github.io/zstreamkit/demo/">Demo</a> ·
   <a href="#install">Install</a> ·
   <a href="#features">Features</a> ·
   <a href="#quick-start">Quick start</a> ·
@@ -61,6 +62,7 @@ A checkout can use `.zstreamkit = .{ .path = "../zstreamkit" }` instead of a fet
 
 - Create a room, mint a token, and seat each participant over HTTP.
 - A publisher POSTs an object. A subscriber polls the latest subgroup bytes.
+- The [demo](https://dbrrt.github.io/zstreamkit/demo/) does that from a web page.
 - `--http3` serves the room API and a native `moqt-23` session on the same port.
 - Each room publishes a `catalog` track of who is publishing.
 - `start` runs the same relay from your own process.

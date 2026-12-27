@@ -406,6 +406,15 @@ html[data-theme="dark"]:root {
   padding: clamp(7rem, 16vw, 20rem) 0 2.5rem;
   text-align: center;
 }
+.hero-demo { padding-bottom: 1.25rem; }
+.demo-home { padding-top: 1.5rem; }
+.demo-page { padding-top: 5.5rem; }
+.demo-page h1 {
+  max-width: 18em;
+  margin: 0 auto;
+  text-align: center;
+}
+.demo-console { margin-top: 1.6rem; }
 .install-section, .section { position: relative; }
 @media (min-width: 761px) {
   .hero { padding-bottom: 1.75rem; }

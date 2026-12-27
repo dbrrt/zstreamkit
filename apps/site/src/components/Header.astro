@@ -14,6 +14,7 @@ const install = home ? "#install" : url("#install");
     </a>
     <div class="top-right">
       <nav class="nav" id="site-nav" aria-label="Primary">
+        <a href={url("demo/")} aria-current={isCurrent(Astro.url.pathname, "demo/") ? "page" : undefined}>Demo</a>
         <a href={url("docs/")}>Docs</a>
         <a href={install}>Install</a>
         <a class="nav-github" href={repoUrl} aria-label="View project">
