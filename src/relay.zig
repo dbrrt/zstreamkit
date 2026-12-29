@@ -18,6 +18,7 @@ pub const Error = error{
     NotFound,
     Forbidden,
     Busy,
+    Alias,
     Payload,
     NoSpace,
 } || wire.Error;
@@ -53,6 +54,8 @@ const Track = struct {
     name_len: u8 = 0,
     owner: u32 = 0,
     alias: u64 = 0,
+    /// The alias the publisher chose in PUBLISH. Its objects name the track with it.
+    wire_alias: ?u64 = null,
     subs: [max_subs]u32 = [_]u32{0} ** max_subs,
     sub_count: u8 = 0,
     slot_gen: [ring]u32 = [_]u32{0} ** ring,
@@ -176,6 +179,20 @@ pub const Relay = struct {
             return i;
         }
         return error.Full;
+    }
+
+    /// Publish `track_name` under the alias its publisher chose. Another live track of the room may not own it.
+    pub fn publishAlias(self: *Relay, session: u32, track_name: []const u8, alias: u64) Error!u16 {
+        const owner = try self.take(session);
+        const room_name = owner.room[0..owner.room_len];
+        const own = self.find(room_name, owner.identity[0..owner.identity_len], track_name);
+        for (&self.tracks, 0..) |*track, i| {
+            if (!track.used or track.wire_alias != alias or !eql(track.room[0..track.room_len], room_name)) continue;
+            if (own != @as(?u16, @intCast(i))) return error.Alias;
+        }
+        const idx = try self.publishTrack(session, track_name);
+        self.tracks[idx].wire_alias = alias;
+        return idx;
     }
 
     pub fn subscribe(self: *Relay, session: u32, publisher: []const u8, track_name: []const u8, filter: message.SubscribeFilter) Error!u16 {
@@ -331,7 +348,7 @@ pub const Relay = struct {
         var i: u16 = 0;
         while (i < max_tracks) : (i += 1) {
             const track = &self.tracks[i];
-            if (track.used and track.owner == session and track.alias == alias) return i;
+            if (track.used and track.owner == session and (track.wire_alias orelse track.alias) == alias) return i;
         }
         return null;
     }
@@ -339,6 +356,20 @@ pub const Relay = struct {
     pub fn largest(self: *const Relay, track: u16) ?message.Location {
         if (track >= max_tracks or !self.tracks[track].used or !self.tracks[track].largest_set) return null;
         return .{ .group = self.tracks[track].largest_group, .object = self.tracks[track].largest_object };
+    }
+
+    /// The largest object, when it falls inside `range`.
+    pub fn largestIn(self: *const Relay, track: u16, range: message.FetchRange) ?message.Location {
+        const loc = self.largest(track) orelse return null;
+        return if (inRange(loc.group, loc.object, range, &self.tracks[track])) loc else null;
+    }
+
+    /// The first object of the current group, when it falls inside `range`.
+    pub fn originIn(self: *const Relay, track_index: u16, range: message.FetchRange) ?message.Location {
+        if (track_index >= max_tracks or !self.tracks[track_index].used) return null;
+        const track = &self.tracks[track_index];
+        if (!track.origin_set or !inRange(track.origin_group, track.origin_object, range, track)) return null;
+        return .{ .group = track.origin_group, .object = track.origin_object };
     }
 
     pub fn copyOrigin(self: *Relay, track: u16, dst: []u8) ?[]u8 {

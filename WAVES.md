@@ -1,6 +1,6 @@
 # zstreamkit waves
 
-This file is the plan for waves `051` through `150`. `051` through `100` finish the MoQ relay. `101` through `150` add browser video and a built-in TURN server. Waves `001` through `006`, `027`, `029`, `033`, `034`, `046`, and `108` through `111` landed. Wave `013` writes `GOAWAY` and refuses a later SETUP. Process shutdown still needs a stop hook.
+This file is the plan for waves `051` through `150`. `051` through `100` finish the MoQ relay. `101` through `150` add browser video and a built-in TURN server. Waves `001` through `006`, `027`, `029`, `033`, `034`, `046`, `051` through `054`, `081`, and `108` through `111` landed. Wave `013` writes `GOAWAY` and refuses a later SETUP. Process shutdown still needs a stop hook.
 
 Do not restore `specs/`, `.specify/`, or a Spec Kit tree. Tests stay in Zig sources. A wave lands with `zig build test`. A change to fanout, buffering, or the QUIC bind also runs the live probe it touches. A new flag defaults off. Docs for a wave name what the caller sends and what the relay returns.
 
@@ -11,12 +11,12 @@ Each wave is one shippable slice. Later waves wait on the depends line. A wave t
 - HTTP room API on bolt: create, list, join, leave, token, tracks, subscribe, objects, poll, metrics, and health. HTTP/1.1 and HTTP/2 share the TCP port. `--http3` adds HTTP/3 and ALPN `moqt-23` on the same UDP port.
 - Bearer API key for room routes. A room token grants publish, subscribe, or both. Identity `room` is reserved.
 - Native MoQ sessions: SETUP, PUBLISH, SUBSCRIBE, SUBSCRIBE_OK, REQUEST_OK, REQUEST_ERROR, REQUEST_UPDATE, TRACK_STATUS, FETCH, PUBLISH_DONE, and GOAWAY.
-- Unknown request messages return `REQUEST_ERROR`. `REQUEST_UPDATE` changes the current-group filter and can pause delivery. `FETCH` returns objects still in the ring. `STOP_SENDING` drops a fetch. After `GOAWAY`, a new SETUP is refused.
+- Unknown request messages return `REQUEST_ERROR`. `REQUEST_UPDATE` changes the current-group filter and can pause delivery. `FETCH` returns the first object of the current group and the objects still in the ring. `STOP_SENDING` drops a fetch. After `GOAWAY`, a new SETUP is refused.
 - Objects travel as draft-23 subgroup streams. A datagram stays a datagram. Objects route by track alias. A payload is at most 16 KiB. Outbound STREAM frames leave in 1000-byte chunks.
 - Each MoQ link holds 16 outbound objects. A full queue drops the new object and counts it. HTTP poll still sees the stored object.
 - Subscribe defaults to the latest object. `"filter":"group"` and LOCATION_FILTER relative start 1 deliver the current group from its first object.
 - Each room publishes `room` / `catalog`. The snapshot is rewritten on publish, unpublish, leave, and connection close.
-- Caps: 32 rooms, 32 participants, 64 tracks, 128 sessions, 16 subscribers per track, a ring of 16, 32 streams per link, 128 MoQ links.
+- Caps: 32 rooms, 32 participants, 64 tracks, 128 sessions, 16 subscribers per track, a ring of 16, 32 open streams per link, 128 MoQ links.
 - `--http3` forces one worker so a publish can queue a packet on a subscriber connection.
 - CI runs `zig build test` on Zig 0.16.0 and checks the OpenMint docs.
 

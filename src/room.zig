@@ -73,7 +73,7 @@ const Hub = struct {
     port: u16 = 0,
 };
 
-var hub: Hub = .{};
+pub var hub: Hub = .{};
 
 pub const Config = struct {
     address: []const u8,
@@ -121,7 +121,7 @@ pub fn start(config: Config) !void {
 
 const moq_alpn = [_][]const u8{"moqt-23"};
 
-fn quicHooks() bind.Hooks {
+pub fn quicHooks() bind.Hooks {
     return .{
         .admit = admitHook,
         .announce = announceHook,
@@ -248,13 +248,12 @@ fn admitHook(token: []const u8, room_name: []const u8) anyerror!u32 {
     return person.session;
 }
 
-fn announceHook(session: u32, track: []const u8) anyerror!u64 {
+fn announceHook(session: u32, track: []const u8, alias: u64) anyerror!void {
     lock();
     defer unlock();
     const created = if (hub.relay.findOwned(session, track)) |_| false else |_| true;
-    const idx = try hub.relay.publishTrack(session, track);
+    _ = try hub.relay.publishAlias(session, track, alias);
     if (created) if (roomBySession(session)) |room| noteCatalog(room);
-    return hub.relay.tracks[idx].alias;
 }
 
 fn subscribeHook(session: u32, publisher: []const u8, track: []const u8, wire: []u8, filter: @import("moq/message.zig").SubscribeFilter) anyerror!bind.Subscribed {
@@ -289,7 +288,7 @@ fn statusHook(session: u32, publisher: []const u8, track: []const u8) anyerror!?
     return hub.relay.largest(idx);
 }
 
-fn fetchHook(session: u32, publisher: []const u8, track: []const u8, range: @import("moq/message.zig").FetchRange, dst: []u8) anyerror!usize {
+fn fetchHook(session: u32, publisher: []const u8, track: []const u8, range: @import("moq/message.zig").FetchRange, dst: []u8) anyerror!bind.Fetched {
     lock();
     defer unlock();
     const owner = hub.relay.sessions[session];
@@ -297,18 +296,34 @@ fn fetchHook(session: u32, publisher: []const u8, track: []const u8, range: @imp
     const idx = hub.relay.findTrack(owner.room[0..owner.room_len], publisher, track) orelse return error.NotFound;
     var slots: [relay_mod.ring]u8 = undefined;
     const n = hub.relay.ringObjects(idx, range, &slots);
-    if (n == 0) return 0;
-    const moq_object = @import("moq/object.zig");
-    const moq_message = @import("moq/message.zig");
+    var origin = hub.relay.originIn(idx, range);
+    if (n == 0 and origin == null) return .{ .len = 0 };
     var used: usize = 0;
-    var i: u8 = 0;
-    while (i < n) : (i += 1) {
-        var slot_buf: [relay_mod.slot_size]u8 = undefined;
-        const wire = hub.relay.copySlot(idx, slots[i], &slot_buf) orelse continue;
-        const got = try moq_object.readSubgroup(wire);
-        used += try moq_message.writeFetchObject(dst[used..], got.group, got.object_id, got.payload);
+    var writer: @import("moq/message.zig").FetchWriter = .{};
+    var slot_buf: [relay_mod.slot_size]u8 = undefined;
+    for (slots[0..n]) |slot| {
+        const group = hub.relay.tracks[idx].slot_group[slot];
+        if (origin) |loc| if (loc.group <= group) {
+            origin = null;
+            used += try writeFetched(&writer, dst[used..], hub.relay.copyOrigin(idx, &slot_buf) orelse continue);
+        };
+        used += try writeFetched(&writer, dst[used..], hub.relay.copySlot(idx, slot, &slot_buf) orelse continue);
     }
-    return used;
+    if (origin != null) if (hub.relay.copyOrigin(idx, &slot_buf)) |wire| {
+        used += try writeFetched(&writer, dst[used..], wire);
+    };
+    return .{ .len = used, .largest = hub.relay.largestIn(idx, range) };
+}
+
+/// One stored object, after an Unknown range when the relay no longer holds what came before it.
+fn writeFetched(writer: *@import("moq/message.zig").FetchWriter, dst: []u8, wire: []const u8) !usize {
+    const got = try @import("moq/object.zig").readSubgroup(wire);
+    var used: usize = 0;
+    if (writer.prior) |prior| if (prior.group == got.group) {
+        if (got.object_id <= prior.object) return 0;
+        if (got.object_id > prior.object + 1) used = try writer.unknown(dst, got.group, got.object_id - 1);
+    };
+    return used + try writer.object(dst[used..], got.group, got.object_id, got.payload);
 }
 
 fn deliverTail(session: u32, track: u16) void {
@@ -339,7 +354,7 @@ fn ingestAliasHook(session: u32, alias: u64, group: u64, object_id: u64, payload
     return .{ .subscribers = n, .wire_len = copied.len };
 }
 
-fn boot(gpa: std.mem.Allocator, api_key: []const u8, host: []const u8, port: u16) !void {
+pub fn boot(gpa: std.mem.Allocator, api_key: []const u8, host: []const u8, port: u16) !void {
     if (hub.live) shutdown();
     if (api_key.len == 0 or api_key.len > hub.api_key.len) return error.InvalidArgument;
     if (host.len == 0 or host.len > hub.host.len) return error.InvalidArgument;
@@ -356,7 +371,7 @@ fn boot(gpa: std.mem.Allocator, api_key: []const u8, host: []const u8, port: u16
     hub.live = true;
 }
 
-fn shutdown() void {
+pub fn shutdown() void {
     if (!hub.live) return;
     hub.relay.deinit(hub.gpa);
     hub.live = false;
@@ -1083,7 +1098,7 @@ fn findKey(body: []const u8, key: []const u8) ?usize {
     return null;
 }
 
-fn jsonString(body: []const u8, key: []const u8, dst: []u8) ?[]u8 {
+pub fn jsonString(body: []const u8, key: []const u8, dst: []u8) ?[]u8 {
     var j = findKey(body, key) orelse return null;
     if (body[j] != '"') return null;
     j += 1;
@@ -1142,7 +1157,7 @@ fn queryUint(target: []const u8, key: []const u8) ?u64 {
     return v;
 }
 
-fn call(scratch: []u8, method: bolt.Method, target: []const u8, headers: []const bolt.Header, body: []const u8) bolt.Response {
+pub fn call(scratch: []u8, method: bolt.Method, target: []const u8, headers: []const bolt.Header, body: []const u8) bolt.Response {
     var resp: bolt.Response = .{ .scratch = scratch };
     const req: bolt.Request = .{
         .method = method,
@@ -1156,7 +1171,7 @@ fn call(scratch: []u8, method: bolt.Method, target: []const u8, headers: []const
     return resp;
 }
 
-fn headerOf(resp: bolt.Response, name: []const u8) ?[]const u8 {
+pub fn headerOf(resp: bolt.Response, name: []const u8) ?[]const u8 {
     for (resp.headers_buf[0..resp.headers_len]) |h| {
         if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
     }
@@ -1327,7 +1342,7 @@ test "moqt-23 payload joins and fans a subgroup object over quic frames" {
     try std.testing.expectEqualStrings("idr", caught.payload);
 
     const enc2 = try moq_object.writeSubgroup(&encoded, camera_alias, 4, 1, "next");
-    const obj2 = try bolt.quic.writeStream(&packet, 6, enc_n, encoded[0..enc2], true);
+    const obj2 = try bolt.quic.writeStream(&packet, 10, 0, encoded[0..enc2], true);
     _ = bind.onPacket(alice_conn, packet[0..obj2], &out);
     try std.testing.expect(bob_conn.send_len > 0);
     Catch.payload = "";
@@ -1336,10 +1351,10 @@ test "moqt-23 payload joins and fans a subgroup object over quic frames" {
     try std.testing.expectEqualStrings("next", forwarded.payload);
 }
 
-fn trackAlias(name: []const u8) ?u64 {
+pub fn trackAlias(name: []const u8) ?u64 {
     for (hub.relay.tracks) |track| {
         if (!track.used) continue;
-        if (std.mem.eql(u8, track.name[0..track.name_len], name)) return track.alias;
+        if (std.mem.eql(u8, track.name[0..track.name_len], name)) return track.wire_alias orelse track.alias;
     }
     return null;
 }
@@ -2534,7 +2549,8 @@ test "unknown request, update, status, and fetch stay on the session" {
     var scan: usize = 0;
     while (scan < fetch_got) : (scan += 1) {
         if (fetch_buf[scan] == moq_message.fetch_header_type) {
-            const obj = try moq_message.readFetchObject(fetch_buf[scan + 2 .. fetch_got]);
+            var reader: moq_message.FetchReader = .{ .buf = fetch_buf[scan + 2 .. fetch_got] };
+            const obj = (try reader.next()).?;
             saw_fetch = std.mem.eql(u8, obj.payload, "key");
             break;
         }
@@ -2548,4 +2564,8 @@ test "unknown request, update, status, and fetch stay on the session" {
     const again_n = try moq_message.writeSetup(&body, .{ .authority = "127.0.0.1", .path = bob_path });
     const refused = bind.onPacket(bob_conn, packet[0..try bolt.quic.writeStream(&packet, 2, bob_setup_n, body[0..again_n], false)], &out);
     try std.testing.expectEqual(@as(usize, 0), refused);
+}
+
+test {
+    _ = @import("room_test.zig");
 }

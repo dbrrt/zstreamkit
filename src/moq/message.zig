@@ -410,6 +410,22 @@ pub fn writeRequestOkLargest(dst: []u8, largest: ?Location) Error!usize {
     return frame(dst, request_ok_type, body[0..n]);
 }
 
+pub fn readRequestOk(body: []const u8) Error!?Location {
+    var pos: usize = 0;
+    const count = try wire.readVi(body, &pos);
+    var prev: u64 = 0;
+    var largest: ?Location = null;
+    var i: u64 = 0;
+    while (i < count) : (i += 1) {
+        const kvp = try wire.readKvp(body, &pos, &prev);
+        if (kvp.type_id != largest_object_param) continue;
+        var lp: usize = 0;
+        const group = try wire.readVi(kvp.bytes, &lp);
+        largest = .{ .group = group, .object = try wire.readVi(kvp.bytes, &lp) };
+    }
+    return largest;
+}
+
 pub const RequestUpdate = struct {
     request_id: u64,
     params: Params,
@@ -512,45 +528,105 @@ pub fn writeFetchHeader(dst: []u8, request_id: u64) Error!usize {
     return n;
 }
 
-pub fn writeFetchObject(dst: []u8, group: u64, object_id: u64, payload: []const u8) Error!usize {
-    // First-object flags: explicit group, object, and priority. Subgroup 0.
-    var n = try wire.writeVi(dst, 0x1C);
-    n += try wire.writeVi(dst[n..], group);
-    n += try wire.writeVi(dst[n..], object_id);
-    if (dst.len - n < 1) return error.NoSpace;
-    dst[n] = 0;
-    n += 1;
-    n += try wire.writeVi(dst[n..], payload.len);
-    if (dst.len - n < payload.len) return error.NoSpace;
-    @memcpy(dst[n..][0..payload.len], payload);
-    return n + payload.len;
-}
+/// Fetch object flags from draft-23 §11.4.1.1.
+const fetch_object_delta: u64 = 0x04;
+const fetch_group_delta: u64 = 0x08;
+const fetch_priority: u64 = 0x10;
+const fetch_unknown_range: u64 = 0x10C;
 
-pub const FetchObject = struct {
-    group: u64,
-    object_id: u64,
-    payload: []const u8,
-    consumed: usize,
+/// Objects of one FETCH stream in ascending order. Every entry after the first is coded against the one before it.
+pub const FetchWriter = struct {
+    prior: ?Location = null,
+
+    pub fn object(self: *FetchWriter, dst: []u8, group: u64, object_id: u64, payload: []const u8) Error!usize {
+        // The priority is always explicit. The subgroup is 0.
+        var flags = fetch_priority;
+        var group_delta = group;
+        var object_delta = object_id;
+        if (self.prior) |prior| {
+            if (group < prior.group or (group == prior.group and object_id <= prior.object)) return error.Malformed;
+            if (group == prior.group) {
+                if (object_id != prior.object + 1) flags |= fetch_object_delta;
+                object_delta = object_id -| (prior.object + 2);
+            } else {
+                flags |= fetch_group_delta | fetch_object_delta;
+                group_delta = group - prior.group - 1;
+            }
+        } else flags |= fetch_group_delta | fetch_object_delta;
+        var n = try wire.writeVi(dst, flags);
+        if (flags & fetch_group_delta != 0) n += try wire.writeVi(dst[n..], group_delta);
+        if (flags & fetch_object_delta != 0) n += try wire.writeVi(dst[n..], object_delta);
+        if (dst.len - n < 1) return error.NoSpace;
+        dst[n] = 0;
+        n += 1;
+        n += try wire.writeBytes(dst[n..], payload);
+        self.prior = .{ .group = group, .object = object_id };
+        return n;
+    }
+
+    /// Every object after the prior one, up to and including this location, is Unknown to the relay.
+    pub fn unknown(self: *FetchWriter, dst: []u8, group: u64, object_id: u64) Error!usize {
+        const prior = self.prior orelse return error.Malformed;
+        if (group != prior.group or object_id <= prior.object) return error.Malformed;
+        var n = try wire.writeVi(dst, fetch_unknown_range);
+        n += try wire.writeVi(dst[n..], 0);
+        n += try wire.writeVi(dst[n..], object_id - prior.object - 1);
+        self.prior = .{ .group = group, .object = object_id };
+        return n;
+    }
 };
 
-pub fn readFetchObject(buf: []const u8) Error!FetchObject {
-    var pos: usize = 0;
-    const flags = try wire.readVi(buf, &pos);
-    if (flags != 0x1C) return error.InvalidHeader;
-    const group = try wire.readVi(buf, &pos);
-    const object_id = try wire.readVi(buf, &pos);
-    if (pos >= buf.len) return error.Truncated;
-    pos += 1;
-    const payload_len = try wire.readVi(buf, &pos);
-    if (payload_len > buf.len - pos) return error.Truncated;
-    const start = pos;
-    pos += @intCast(payload_len);
-    return .{
-        .group = group,
-        .object_id = object_id,
-        .payload = buf[start..pos],
-        .consumed = pos,
-    };
+pub const FetchEntry = struct {
+    group: u64,
+    object_id: u64,
+    payload: []const u8 = &.{},
+    /// The entry is the end of an Unknown range, not an object.
+    unknown: bool = false,
+};
+
+pub const FetchReader = struct {
+    buf: []const u8,
+    pos: usize = 0,
+    prior: ?Location = null,
+
+    pub fn next(self: *FetchReader) Error!?FetchEntry {
+        if (self.pos == self.buf.len) return null;
+        const flags = try wire.readVi(self.buf, &self.pos);
+        if (flags == fetch_unknown_range) {
+            const group_delta = try wire.readVi(self.buf, &self.pos);
+            const object_delta = try wire.readVi(self.buf, &self.pos);
+            const loc: Location = if (self.prior) |prior| .{
+                .group = try add(prior.group, group_delta),
+                .object = if (group_delta == 0) try add(prior.object, try add(object_delta, 1)) else object_delta,
+            } else .{ .group = group_delta, .object = object_delta };
+            self.prior = loc;
+            return .{ .group = loc.group, .object_id = loc.object, .unknown = true };
+        }
+        const needed = fetch_group_delta | fetch_object_delta;
+        if (flags & ~(needed | fetch_priority) != 0) return error.InvalidHeader;
+        if (self.prior == null and flags & needed != needed) return error.InvalidHeader;
+        var loc: Location = self.prior orelse .{ .group = 0, .object = 0 };
+        const new_group = flags & fetch_group_delta != 0;
+        if (new_group) {
+            const delta = try wire.readVi(self.buf, &self.pos);
+            loc.group = if (self.prior == null) delta else try add(loc.group, try add(delta, 1));
+        }
+        if (flags & fetch_object_delta != 0) {
+            const delta = try wire.readVi(self.buf, &self.pos);
+            loc.object = if (new_group) delta else try add(loc.object, try add(delta, 2));
+        } else loc.object = try add(loc.object, 1);
+        if (flags & fetch_priority != 0) {
+            if (self.pos == self.buf.len) return error.Truncated;
+            self.pos += 1;
+        }
+        const payload = try wire.readBytes(self.buf, &self.pos, self.buf.len);
+        self.prior = loc;
+        return .{ .group = loc.group, .object_id = loc.object, .payload = payload };
+    }
+};
+
+fn add(a: u64, b: u64) Error!u64 {
+    return std.math.add(u64, a, b) catch error.Overflow;
 }
 
 pub fn writeRequestError(dst: []u8, code: u64, retry_ms: u64, reason: []const u8) Error!usize {
@@ -705,4 +781,32 @@ test "SUBSCRIBE and PUBLISH round-trip a room track" {
     const fetched = try readFetch(fetch_msg.body);
     try std.testing.expectEqual(@as(u64, 2), fetched.range.start_group);
     try std.testing.expectEqual(@as(u64, 1), fetched.range.end_object.?);
+}
+
+test "FETCH objects are coded against the entry before them" {
+    var buf: [128]u8 = undefined;
+    var writer: FetchWriter = .{};
+    var n = try writer.object(&buf, 4, 0, "key");
+    n += try writer.unknown(buf[n..], 4, 6);
+    n += try writer.object(buf[n..], 4, 7, "seven");
+    n += try writer.object(buf[n..], 4, 9, "nine");
+    n += try writer.object(buf[n..], 6, 0, "next");
+    try std.testing.expectError(error.Malformed, writer.object(buf[n..], 6, 0, "again"));
+
+    var reader: FetchReader = .{ .buf = buf[0..n] };
+    const want = [_]FetchEntry{
+        .{ .group = 4, .object_id = 0, .payload = "key" },
+        .{ .group = 4, .object_id = 6, .unknown = true },
+        .{ .group = 4, .object_id = 7, .payload = "seven" },
+        .{ .group = 4, .object_id = 9, .payload = "nine" },
+        .{ .group = 6, .object_id = 0, .payload = "next" },
+    };
+    for (want) |entry| {
+        const got = (try reader.next()).?;
+        try std.testing.expectEqual(entry.group, got.group);
+        try std.testing.expectEqual(entry.object_id, got.object_id);
+        try std.testing.expectEqual(entry.unknown, got.unknown);
+        try std.testing.expectEqualStrings(entry.payload, got.payload);
+    }
+    try std.testing.expect((try reader.next()) == null);
 }

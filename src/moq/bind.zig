@@ -18,13 +18,21 @@ pub const Ingested = struct {
     wire_len: usize,
 };
 
+pub const Fetched = struct {
+    /// Bytes of fetch objects written. 0 means the relay holds nothing in the range.
+    len: usize,
+    /// Set when the largest object falls inside the range.
+    largest: ?message.Location = null,
+};
+
 pub const Hooks = struct {
     admit: *const fn (token: []const u8, room_name: []const u8) anyerror!u32,
-    announce: *const fn (session: u32, track: []const u8) anyerror!u64,
+    /// `alias` is the one the publisher chose for its own objects.
+    announce: *const fn (session: u32, track: []const u8, alias: u64) anyerror!void,
     subscribe: *const fn (session: u32, publisher: []const u8, track: []const u8, wire: []u8, filter: message.SubscribeFilter) anyerror!Subscribed,
     pause: *const fn (session: u32, paused: bool) anyerror!void,
     status: *const fn (session: u32, publisher: []const u8, track: []const u8) anyerror!?message.Location,
-    fetch: *const fn (session: u32, publisher: []const u8, track: []const u8, range: message.FetchRange, dst: []u8) anyerror!usize,
+    fetch: *const fn (session: u32, publisher: []const u8, track: []const u8, range: message.FetchRange, dst: []u8) anyerror!Fetched,
     /// Objects of the current group that follow the one just sent on subscribe.
     deliverTail: *const fn (session: u32, track: u16) void,
     /// `alias` is the track alias from the subgroup header or object datagram.
@@ -64,6 +72,8 @@ const BoundFetch = struct {
 
 const max_links = 128;
 const max_streams = 32;
+const done_streams = 64;
+const no_stream = std.math.maxInt(u64);
 const stream_cap = relay.max_payload + 128;
 /// One QUIC packet can carry about this much STREAM payload. The rest waits for the next packet.
 const quic_chunk = 1000;
@@ -73,6 +83,12 @@ const Stream = struct {
     id: u64 = 0,
     len: u16 = 0,
     expect: u64 = 0,
+    /// Bytes already sent back on this stream, so each reply continues the one before it.
+    sent: u64 = 0,
+    /// The peer finished the stream at `expect`.
+    fin: bool = false,
+    /// A message on this stream was already handled.
+    begun: bool = false,
     bytes: [stream_cap]u8 = undefined,
 };
 
@@ -81,6 +97,9 @@ const Outbox = struct {
     /// A complete MoQ datagram. It is not a STREAM and is not split across packets.
     datagram: bool = false,
     id: u64 = 0,
+    /// Stream offset of `bytes`. It is 0 unless a FETCH stream needs more than one box.
+    base: u64 = 0,
+    fin: bool = true,
     off: u32 = 0,
     len: u32 = 0,
     bytes: [relay.slot_size]u8 = undefined,
@@ -100,7 +119,10 @@ const Link = struct {
     control_off: u64 = 0,
     next_uni: u64 = 7,
     streams: [max_streams]Stream = [_]Stream{.{}} ** max_streams,
-    pubs: [4]BoundPub = [_]BoundPub{.{}} ** 4,
+    /// Streams that ended, newest overwriting oldest, so a retransmit does not open one again.
+    done: [done_streams]u64 = [_]u64{no_stream} ** done_streams,
+    done_at: u8 = 0,
+    pubs: [16]BoundPub = [_]BoundPub{.{}} ** 16,
     subs: [16]BoundSub = [_]BoundSub{.{}} ** 16,
     fetches: [4]BoundFetch = [_]BoundFetch{.{}} ** 4,
     outq: [out_queue]Outbox = [_]Outbox{.{}} ** out_queue,
@@ -247,8 +269,10 @@ fn walk(visit: anytype, payload: []const u8) void {
 
 fn onStream(visit: anytype, slice: bolt.quic.StreamSlice) void {
     const stream = streamFor(visit.link, slice.id) orelse return;
-    if (slice.offset + slice.data.len <= stream.expect) return;
     if (slice.offset > stream.expect) return;
+    const end = slice.offset + slice.data.len;
+    if (slice.fin and end >= stream.expect) stream.fin = true;
+    if (end < stream.expect or (end == stream.expect and !slice.fin)) return;
     const skip: usize = @intCast(stream.expect - slice.offset);
     const chunk = slice.data[skip..];
     if (stream.len + chunk.len > stream.bytes.len) return;
@@ -256,6 +280,7 @@ fn onStream(visit: anytype, slice: bolt.quic.StreamSlice) void {
     stream.len += @intCast(chunk.len);
     stream.expect += chunk.len;
     pull(visit, stream);
+    if (stream.used and stream.fin and stream.id % 4 == 2) endStream(visit.link, stream.id);
 }
 
 fn onDatagram(visit: anytype, data: []const u8) void {
@@ -275,8 +300,14 @@ fn pull(visit: anytype, stream: *Stream) void {
 
 fn pullControl(visit: anytype, stream: *Stream) void {
     while (stream.len > 0) {
-        const msg = message.readMessage(stream.bytes[0..stream.len]) catch return;
+        const msg = message.readMessage(stream.bytes[0..stream.len]) catch |err| {
+            if (err == error.Truncated and !stream.fin) return;
+            if (stream.id % 4 == 0 and !stream.begun) closeRequest(visit, stream.id, message.err_malformed_track, "message");
+            return;
+        };
         handle(visit, stream.id, msg);
+        stream.begun = true;
+        if (!stream.used) return;
         const rest = stream.len - msg.consumed;
         std.mem.copyForwards(u8, stream.bytes[0..rest], stream.bytes[msg.consumed..stream.len]);
         stream.len = @intCast(rest);
@@ -318,11 +349,11 @@ fn handleSetup(visit: anytype, body: []const u8) void {
 
 fn handleSubscribe(visit: anytype, stream_id: u64, body: []const u8) void {
     if (!visit.link.joined) return replyError(visit, stream_id, message.err_unauthorized, "setup");
-    const view = message.readSubscribe(body) catch return replyError(visit, stream_id, message.err_malformed_track, "subscribe");
-    if (view.field_count < 2) return replyError(visit, stream_id, message.err_malformed_track, "subscribe");
+    const view = message.readSubscribe(body) catch return closeRequest(visit, stream_id, message.err_malformed_track, "subscribe");
+    if (view.field_count < 2) return closeRequest(visit, stream_id, message.err_malformed_track, "subscribe");
     var publisher: [relay.name_max]u8 = undefined;
     var track: [relay.name_max]u8 = undefined;
-    if (view.fields[1].len > publisher.len or view.track.len > track.len) return replyError(visit, stream_id, message.err_malformed_track, "subscribe");
+    if (view.fields[1].len > publisher.len or view.track.len > track.len) return closeRequest(visit, stream_id, message.err_malformed_track, "subscribe");
     @memcpy(publisher[0..view.fields[1].len], view.fields[1]);
     @memcpy(track[0..view.track.len], view.track);
     var wire: [relay.slot_size]u8 = undefined;
@@ -336,25 +367,25 @@ fn handleSubscribe(visit: anytype, stream_id: u64, body: []const u8) void {
     rememberSub(visit.link, stream_id, view.request_id, publisher[0..view.fields[1].len], track[0..view.track.len], view.filter);
     var ok_buf: [128]u8 = undefined;
     const n = message.writeSubscribeOk(&ok_buf, sub.alias, null, sub.largest) catch return;
-    _ = emit(visit, stream_id, 0, ok_buf[0..n], false);
+    reply(visit, stream_id, ok_buf[0..n], false);
     if (sub.wire_len != 0) sendObject(visit, &.{visit.link.session}, wire[0..sub.wire_len]);
     if (sub.catchup) visit.api.deliverTail(visit.link.session, sub.track);
 }
 
 fn handlePublish(visit: anytype, stream_id: u64, body: []const u8) void {
     if (!visit.link.joined) return replyError(visit, stream_id, message.err_unauthorized, "setup");
-    const view = message.readPublish(body) catch return replyError(visit, stream_id, message.err_malformed_track, "publish");
+    const view = message.readPublish(body) catch return closeRequest(visit, stream_id, message.err_malformed_track, "publish");
     var track: [relay.name_max]u8 = undefined;
     if (view.track.len > track.len) return replyError(visit, stream_id, message.err_malformed_track, "publish");
     @memcpy(track[0..view.track.len], view.track);
-    const alias = visit.api.announce(visit.link.session, track[0..view.track.len]) catch |err| {
-        return replyError(visit, stream_id, requestCode(err), "publish");
+    if (!pubRoom(visit.link, stream_id)) return replyError(visit, stream_id, message.err_unavailable, "publish");
+    visit.api.announce(visit.link.session, track[0..view.track.len], view.alias) catch |err| {
+        return replyError(visit, stream_id, requestCode(err), if (err == error.Alias) "alias" else "publish");
     };
-    _ = alias;
     rememberPub(visit.link, stream_id, track[0..view.track.len]);
     var ok_buf: [16]u8 = undefined;
     const n = message.writeRequestOk(&ok_buf) catch return;
-    _ = emit(visit, stream_id, 0, ok_buf[0..n], false);
+    reply(visit, stream_id, ok_buf[0..n], false);
 }
 
 fn handlePublishDone(visit: anytype, stream_id: u64, body: []const u8) void {
@@ -432,6 +463,8 @@ fn enqueue(link: *Link, wire: []const u8) ?*Outbox {
     slot.used = true;
     slot.datagram = false;
     slot.id = link.next_uni;
+    slot.base = 0;
+    slot.fin = true;
     slot.off = 0;
     slot.len = @intCast(wire.len);
     @memcpy(slot.bytes[0..wire.len], wire);
@@ -508,9 +541,9 @@ fn emitChunk(visit: anytype, box: *Outbox) u32 {
     while (off < box.len) {
         const remain = box.len - off;
         const take: u32 = @min(remain, quic_chunk);
-        const fin = off + take == box.len;
+        const fin = box.fin and off + take == box.len;
         const data = box.bytes[off..][0..take];
-        if (!emit(visit, box.id, off, data, fin)) break;
+        if (!emit(visit, box.id, box.base + off, data, fin)) break;
         off += take;
     }
     return off;
@@ -544,9 +577,9 @@ fn flushOut(link: *Link) void {
         while (box.off < box.len) {
             const remain = box.len - box.off;
             const take: u32 = @min(remain, quic_chunk);
-            const fin = box.off + take == box.len;
+            const fin = box.fin and box.off + take == box.len;
             var frame: [quic_chunk + 64]u8 = undefined;
-            const n = bolt.quic.writeStream(&frame, box.id, box.off, box.bytes[box.off..][0..take], fin) catch return;
+            const n = bolt.quic.writeStream(&frame, box.id, box.base + box.off, box.bytes[box.off..][0..take], fin) catch return;
             if (!bolt.quic.queueFrames(conn, frame[0..n])) return;
             box.off += take;
         }
@@ -562,6 +595,7 @@ fn emit(visit: anytype, id: u64, offset: u64, data: []const u8, fin: bool) bool 
 
 fn cancelStream(visit: anytype, stream_id: u64) void {
     if (!visit.link.joined) return;
+    defer endStream(visit.link, stream_id);
     if (subAt(visit.link, stream_id)) |sub| {
         var publisher: [relay.name_max]u8 = undefined;
         var track: [relay.name_max]u8 = undefined;
@@ -631,53 +665,66 @@ fn handleUpdate(visit: anytype, stream_id: u64, body: []const u8) void {
         if (again.wire_len != 0) sendObject(visit, &.{visit.link.session}, wire[0..again.wire_len]);
         if (again.catchup) visit.api.deliverTail(visit.link.session, again.track);
     }
-    var ok_buf: [16]u8 = undefined;
-    const n = message.writeRequestOk(&ok_buf) catch return;
-    _ = emit(visit, stream_id, 0, ok_buf[0..n], false);
-    _ = update.request_id;
+    const largest = visit.api.status(visit.link.session, sub.publisher[0..sub.publisher_len], sub.name[0..sub.len]) catch null;
+    var ok_buf: [64]u8 = undefined;
+    const n = message.writeRequestOkLargest(&ok_buf, largest) catch return;
+    reply(visit, stream_id, ok_buf[0..n], false);
 }
 
 fn handleStatus(visit: anytype, stream_id: u64, body: []const u8) void {
     if (!visit.link.joined) return replyError(visit, stream_id, message.err_unauthorized, "setup");
-    const view = message.readTrackStatus(body) catch return replyError(visit, stream_id, message.err_malformed_track, "status");
-    if (view.field_count < 2) return replyError(visit, stream_id, message.err_malformed_track, "status");
+    const view = message.readTrackStatus(body) catch return closeRequest(visit, stream_id, message.err_malformed_track, "status");
+    if (view.field_count < 2) return closeRequest(visit, stream_id, message.err_malformed_track, "status");
     const largest = visit.api.status(visit.link.session, view.fields[1], view.track) catch |err| {
         return replyError(visit, stream_id, requestCode(err), "status");
     };
     var ok_buf: [64]u8 = undefined;
     const n = message.writeRequestOkLargest(&ok_buf, largest) catch return;
-    _ = emit(visit, stream_id, 0, ok_buf[0..n], true);
+    reply(visit, stream_id, ok_buf[0..n], true);
+    endStream(visit.link, stream_id);
 }
 
 fn handleFetch(visit: anytype, stream_id: u64, body: []const u8) void {
     if (!visit.link.joined) return replyError(visit, stream_id, message.err_unauthorized, "setup");
-    const view = message.readFetch(body) catch return replyError(visit, stream_id, message.err_malformed_track, "fetch");
-    if (view.field_count < 2) return replyError(visit, stream_id, message.err_malformed_track, "fetch");
-    var objects: [relay.slot_size]u8 = undefined;
-    const n = visit.api.fetch(visit.link.session, view.fields[1], view.track, view.range, &objects) catch |err| {
+    const view = message.readFetch(body) catch return closeRequest(visit, stream_id, message.err_malformed_track, "fetch");
+    if (view.field_count < 2) return closeRequest(visit, stream_id, message.err_malformed_track, "fetch");
+    const header_n = message.writeFetchHeader(&fetch_wire, view.request_id) catch return;
+    const got = visit.api.fetch(visit.link.session, view.fields[1], view.track, view.range, fetch_wire[header_n..]) catch |err| {
         const code = if (err == error.NotFound) message.err_does_not_exist else if (err == error.Payload) message.err_invalid_range else requestCode(err);
         return replyError(visit, stream_id, code, "fetch");
     };
-    if (n == 0) return replyError(visit, stream_id, message.err_invalid_range, "fetch");
-    var wire: [relay.slot_size]u8 = undefined;
-    const header_n = message.writeFetchHeader(&wire, view.request_id) catch return;
-    if (header_n + n > wire.len) return replyError(visit, stream_id, message.err_unavailable, "fetch");
-    @memcpy(wire[header_n..][0..n], objects[0..n]);
-    var ok_buf: [16]u8 = undefined;
-    const ok_n = message.writeRequestOk(&ok_buf) catch return;
-    _ = emit(visit, stream_id, 0, ok_buf[0..ok_n], false);
+    if (got.len == 0) return replyError(visit, stream_id, message.err_invalid_range, "fetch");
+    const wire = fetch_wire[0 .. header_n + got.len];
+    if (boxesFor(wire.len) > out_queue - visit.link.out_count) return replyError(visit, stream_id, message.err_unavailable, "fetch");
+    var ok_buf: [64]u8 = undefined;
+    const ok_n = message.writeRequestOkLargest(&ok_buf, got.largest) catch return;
+    reply(visit, stream_id, ok_buf[0..ok_n], false);
     const data_id = visit.link.next_uni;
     visit.link.next_uni += 4;
     rememberFetch(visit.link, stream_id, data_id);
-    sendFetch(visit, data_id, wire[0 .. header_n + n]);
+    sendFetch(visit, data_id, wire);
+}
+
+/// FETCH_HEADER and the stored objects of one FETCH. A range can hold the origin and a full ring.
+threadlocal var fetch_wire: [(relay.ring + 1) * relay.slot_size]u8 = undefined;
+
+fn boxesFor(len: usize) usize {
+    return (len + relay.slot_size - 1) / relay.slot_size;
 }
 
 fn sendFetch(visit: anytype, stream_id: u64, wire: []const u8) void {
-    const box = enqueue(visit.link, wire) orelse return;
-    box.id = stream_id;
-    if (visit.link.out_count == 1) {
-        box.off = emitChunk(visit, box);
-        if (box.off >= box.len) popOut(visit.link);
+    var at: usize = 0;
+    while (at < wire.len) {
+        const take = @min(wire.len - at, relay.slot_size);
+        const box = enqueue(visit.link, wire[at..][0..take]) orelse return;
+        box.id = stream_id;
+        box.base = at;
+        at += take;
+        box.fin = at == wire.len;
+        if (visit.link.out_count == 1) {
+            box.off = emitChunk(visit, box);
+            if (box.off >= box.len) popOut(visit.link);
+        }
     }
 }
 
@@ -732,6 +779,13 @@ fn rememberPub(link: *Link, stream: u64, name: []const u8) void {
     }
 }
 
+fn pubRoom(link: *const Link, stream: u64) bool {
+    for (link.pubs) |slot| {
+        if (!slot.used or slot.stream == stream) return true;
+    }
+    return false;
+}
+
 fn pubName(link: *const Link, stream: u64) ?[]const u8 {
     for (link.pubs) |slot| {
         if (slot.used and slot.stream == stream) return slot.name[0..slot.len];
@@ -771,7 +825,19 @@ fn linkFor(conn: *bolt.quic.QuicConn) *Link {
     return &links[0];
 }
 
+/// Free the slot. Later bytes on this stream are ignored.
+fn endStream(link: *Link, id: u64) void {
+    for (&link.streams) |*stream| {
+        if (!stream.used or stream.id != id) continue;
+        stream.used = false;
+        link.done[link.done_at] = id;
+        link.done_at = (link.done_at + 1) % done_streams;
+        return;
+    }
+}
+
 fn streamFor(link: *Link, id: u64) ?*Stream {
+    if (std.mem.indexOfScalar(u64, &link.done, id) != null) return null;
     for (&link.streams) |*stream| {
         if (stream.used and stream.id == id) return stream;
     }
@@ -788,14 +854,27 @@ fn streamFor(link: *Link, id: u64) ?*Stream {
 fn replyError(visit: anytype, stream_id: u64, code: u64, reason: []const u8) void {
     var buf: [256]u8 = undefined;
     const n = message.writeRequestError(&buf, code, 0, reason) catch return;
-    _ = emit(visit, stream_id, 0, buf[0..n], false);
+    reply(visit, stream_id, buf[0..n], false);
+}
+
+/// Answer an unreadable first request and finish its stream. The session stays up.
+fn closeRequest(visit: anytype, stream_id: u64, code: u64, reason: []const u8) void {
+    var buf: [256]u8 = undefined;
+    const n = message.writeRequestError(&buf, code, 0, reason) catch return;
+    reply(visit, stream_id, buf[0..n], true);
+    endStream(visit.link, stream_id);
+}
+
+fn reply(visit: anytype, stream_id: u64, data: []const u8, fin: bool) void {
+    const stream = streamFor(visit.link, stream_id) orelse return;
+    if (emit(visit, stream_id, stream.sent, data, fin)) stream.sent += data.len;
 }
 
 fn requestCode(err: anyerror) u64 {
     return switch (err) {
         error.NotFound => message.err_does_not_exist,
         error.Forbidden => message.err_unauthorized,
-        error.Name => message.err_malformed_track,
+        error.Name, error.Alias => message.err_malformed_track,
         error.Full => message.err_unavailable,
         else => message.err_internal,
     };

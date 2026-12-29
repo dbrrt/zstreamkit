@@ -19,7 +19,11 @@ SETUP uses path `/demo?t=<token>`, where `demo` is the room and the token is the
 
 `PUBLISH` announces a track. `SUBSCRIBE` asks for that track. Objects travel as subgroup streams. `PUBLISH_DONE` ends the track.
 
-`REQUEST_UPDATE` on the subscribe stream changes the filter or pauses delivery. `TRACK_STATUS` returns the largest object. `FETCH` returns objects still in the ring. An unknown request returns `REQUEST_ERROR`. After `GOAWAY`, a new SETUP is refused.
+Objects name the track with the alias in `PUBLISH`. Another live track of the room may not own that alias, or the reply is `REQUEST_ERROR`. `SUBSCRIBE_OK` carries the alias a subscriber reads.
+
+The replies to `FETCH` and `REQUEST_UPDATE` carry the largest object. `FETCH` leaves it out when the range ends before it. A first request the relay cannot read gets `REQUEST_ERROR` and its stream is finished. The session stays up.
+
+`REQUEST_UPDATE` on the subscribe stream changes the filter or pauses delivery. `TRACK_STATUS` returns the largest object. `FETCH` returns the first object of the current group, then the objects still in the ring. An object the relay no longer holds is an Unknown range. An unknown request returns `REQUEST_ERROR`. After `GOAWAY`, a new SETUP is refused.
 
 A dropped QUIC peer leaves the room. The catalog updates when that close is seen.
 

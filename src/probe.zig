@@ -68,7 +68,7 @@ fn moqFanout(port: u16, alice: []const u8, bob: []const u8) !void {
     if (!std.mem.eql(u8, got.payload, "idr")) return error.Object;
 
     const enc2 = try zstreamkit.object.writeSubgroup(&encoded, 1, 4, 1, "next");
-    const obj2 = try quic.writeStream(&frame, 6, enc_n, encoded[0..enc2], true);
+    const obj2 = try quic.writeStream(&frame, 10, 0, encoded[0..enc2], true);
     try alice_conn.send(frame[0..obj2]);
     const pushed = try bob_conn.recvApp();
     const forwarded_bytes = streamPayload(pushed) orelse return error.Object;
@@ -81,9 +81,9 @@ fn moqFanout(port: u16, alice: []const u8, bob: []const u8) !void {
     const big_n = try zstreamkit.object.writeSubgroup(&big_wire, 1, 5, 0, &big);
     const half = big_n / 2;
     var big_pkt: [1200]u8 = undefined;
-    const n1 = try quic.writeStream(&big_pkt, 10, 0, big_wire[0..half], false);
+    const n1 = try quic.writeStream(&big_pkt, 14, 0, big_wire[0..half], false);
     try alice_conn.send(big_pkt[0..n1]);
-    const n2 = try quic.writeStream(&big_pkt, 10, half, big_wire[half..big_n], true);
+    const n2 = try quic.writeStream(&big_pkt, 14, half, big_wire[half..big_n], true);
     try alice_conn.send(big_pkt[0..n2]);
     var acc: [2200]u8 = undefined;
     var acc_n: usize = 0;
