@@ -139,6 +139,7 @@ pub fn quicHooks() bind.Hooks {
         .fetch = fetchHook,
         .deliverTail = deliverTail,
         .ingestAlias = ingestAliasHook,
+        .endGroup = endGroupHook,
         .endTrack = endTrackHook,
         .unsubscribe = unsubscribeHook,
         .depart = departHook,
@@ -357,12 +358,14 @@ fn fetchHook(session: u32, publisher: []const u8, track: []const u8, range: @imp
 /// One stored object, after an Unknown range when the relay no longer holds what came before it.
 fn writeFetched(writer: *@import("moq/message.zig").FetchWriter, dst: []u8, wire: []const u8) !usize {
     const got = try @import("moq/object.zig").readSubgroup(wire);
+    // FETCH has no object status. The gap it leaves is Unknown.
+    if (got.status) |status| if (status != 0) return 0;
     var used: usize = 0;
     if (writer.prior) |prior| if (prior.group == got.group) {
         if (got.object_id <= prior.object) return 0;
         if (got.object_id > prior.object + 1) used = try writer.unknown(dst, got.group, got.object_id - 1);
     };
-    return used + try writer.object(dst[used..], got.group, got.object_id, got.payload);
+    return used + try writer.object(dst[used..], got);
 }
 
 fn deliverTail(session: u32, track: u16) void {
@@ -376,11 +379,18 @@ fn deliverTail(session: u32, track: u16) void {
     }
 }
 
-fn ingestAliasHook(session: u32, alias: u64, group: u64, object_id: u64, payload: []const u8, subs: []u32, wire: []u8) anyerror!bind.Ingested {
+fn endGroupHook(session: u32, alias: u64, group: u64, object_id: u64) void {
     lock();
     defer unlock();
-    const idx = hub.relay.findOwnedAlias(session, alias) orelse return error.NotFound;
-    try hub.relay.writePayload(session, idx, group, object_id, payload);
+    const idx = hub.relay.findOwnedAlias(session, alias) orelse return;
+    hub.relay.endGroup(idx, group, object_id);
+}
+
+fn ingestAliasHook(session: u32, obj: @import("moq/object.zig").Object, subs: []u32, wire: []u8) anyerror!bind.Ingested {
+    lock();
+    defer unlock();
+    const idx = hub.relay.findOwnedAlias(session, obj.alias) orelse return error.NotFound;
+    try hub.relay.store(session, idx, obj);
     const copied = hub.relay.copyLatest(idx, wire) orelse return error.NotFound;
     var n: usize = 0;
     var i: u8 = 0;
@@ -390,7 +400,7 @@ fn ingestAliasHook(session: u32, alias: u64, group: u64, object_id: u64, payload
         subs[n] = id;
         n += 1;
     }
-    return .{ .subscribers = n, .wire_len = copied.len };
+    return .{ .subscribers = n, .wire_len = copied.len, .alias = hub.relay.tracks[idx].alias };
 }
 
 pub fn boot(gpa: std.mem.Allocator, api_key: []const u8, host: []const u8, port: u16) !void {

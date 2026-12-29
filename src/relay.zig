@@ -237,13 +237,28 @@ pub const Relay = struct {
     }
 
     pub fn writePayload(self: *Relay, session: u32, track_index: u16, group: u64, object_id: u64, payload: []const u8) Error!void {
-        if (payload.len > max_payload) return error.Payload;
+        return self.store(session, track_index, .{
+            .alias = 0,
+            .group = group,
+            .object_id = object_id,
+            .payload = payload,
+            .first_object = object_id == 0,
+        });
+    }
+
+    /// Keep one object and tell its subscribers. The relay sets its own alias.
+    pub fn store(self: *Relay, session: u32, track_index: u16, obj: object.Object) Error!void {
+        if (obj.payload.len + obj.properties.len > max_payload) return error.Payload;
         if (track_index >= max_tracks or !self.tracks[track_index].used) return error.NotFound;
         const track = &self.tracks[track_index];
         if (track.owner != session) return error.Forbidden;
         const slot: u8 = track.write_at;
         const mem = self.slotSlice(track_index, slot);
-        const n = try object.writeSubgroup(mem, track.alias, group, object_id, payload);
+        var own = obj;
+        own.alias = track.alias;
+        const n = try object.writeStream(mem, own);
+        const group = obj.group;
+        const object_id = obj.object_id;
         track.slot_len[slot] = @intCast(n);
         track.slot_group[slot] = group;
         track.slot_object[slot] = object_id;
@@ -257,6 +272,20 @@ pub const Relay = struct {
         while (s < track.sub_count) : (s += 1) {
             if (self.sessions[track.subs[s]].paused) continue;
             self.push(track.subs[s], track_index, slot);
+        }
+    }
+
+    /// The stream that carried this object ended, and with it the group.
+    pub fn endGroup(self: *Relay, track_index: u16, group: u64, object_id: u64) void {
+        if (track_index >= max_tracks or !self.tracks[track_index].used) return;
+        const track = &self.tracks[track_index];
+        for (0..ring) |i| {
+            const slot: u8 = @intCast(i);
+            if (track.slot_gen[slot] == 0 or track.slot_group[slot] != group or track.slot_object[slot] != object_id) continue;
+            object.markEnd(self.slotSlice(track_index, slot)[0..track.slot_len[slot]]);
+        }
+        if (track.origin_set and track.origin_group == group and track.origin_object == object_id) {
+            object.markEnd(self.originSlice(track_index)[0..track.origin_len]);
         }
     }
 

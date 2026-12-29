@@ -17,7 +17,7 @@ The control plane stays HTTP. Native sessions use ALPN `moqt-23`.
 
 SETUP uses path `/demo?t=<token>`, where `demo` is the room and the token is the one `POST /v1/token` returned. A SETUP token on the path also works when the query is absent.
 
-`PUBLISH` announces a track. `SUBSCRIBE` asks for that track. Objects travel as subgroup streams. `PUBLISH_DONE` ends the track.
+`PUBLISH` announces a track. `SUBSCRIBE` asks for that track. Objects travel as subgroup streams or datagrams. A subgroup stream may carry several objects, a nonzero subgroup id, an object property block, and the end-of-group bit on its last object. A datagram may carry a property block, end of group, or an object status instead of a payload. `PUBLISH_DONE` ends the track.
 
 Objects name the track with the alias in `PUBLISH`. Another live track of the room may not own that alias, or the reply is `REQUEST_ERROR`. `SUBSCRIBE_OK` carries the alias a subscriber reads.
 

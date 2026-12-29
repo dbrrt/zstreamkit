@@ -14,12 +14,15 @@ const api = [_]bolt.Header{.{ .name = "authorization", .value = "Bearer dev" }};
 
 const Peer = struct {
     const Piece = struct { id: u64, offset: u64, at: usize, len: usize, fin: bool };
+    const Span = struct { at: usize, len: usize };
     const Sent = struct { id: u64, offset: u64 };
 
     conn: *bolt.quic.QuicConn,
     identity: []const u8,
     pieces: std.ArrayList(Piece) = .empty,
     bytes: std.ArrayList(u8) = .empty,
+    dgrams: std.ArrayList(Span) = .empty,
+    dgram_bytes: std.ArrayList(u8) = .empty,
     sent: std.ArrayList(Sent) = .empty,
     next_bidi: u64 = 0,
     next_uni: u64 = 6,
@@ -61,6 +64,8 @@ const Peer = struct {
     fn close(self: *Peer) void {
         self.pieces.deinit(testing.allocator);
         self.bytes.deinit(testing.allocator);
+        self.dgrams.deinit(testing.allocator);
+        self.dgram_bytes.deinit(testing.allocator);
         self.sent.deinit(testing.allocator);
         bolt.quic.destroy(testing.allocator, self.conn);
     }
@@ -81,9 +86,9 @@ const Peer = struct {
             const n = self.conn.send_len;
             try self.keep(self.conn.send_buf[0..n]);
             self.conn.send_len = 0;
-            const before = self.pieces.items.len;
+            const before = self.pieces.items.len + self.dgrams.items.len;
             try self.packet(&.{0x01});
-            if (n == 0 and self.conn.send_len == 0 and self.pieces.items.len == before) return;
+            if (n == 0 and self.conn.send_len == 0 and self.pieces.items.len + self.dgrams.items.len == before) return;
         }
     }
 
@@ -103,7 +108,63 @@ const Peer = struct {
             }
         }.see;
         bolt.quic.readStreams(frames, self, see);
+        try self.keepDatagrams(frames);
         if (bolt.quic.closesConnection(frames)) self.closed = try closeCode(frames);
+    }
+
+    fn keepDatagrams(self: *Peer, frames: []const u8) !void {
+        var pos: usize = 0;
+        while (pos < frames.len) {
+            const b = frames[pos];
+            if (b & 0xf8 == 0x08) {
+                pos += 1;
+                _ = bolt.quic.readVarint(frames, &pos) catch return;
+                if (b & 0x04 != 0) _ = bolt.quic.readVarint(frames, &pos) catch return;
+                const len: u64 = if (b & 0x02 != 0) bolt.quic.readVarint(frames, &pos) catch return else frames.len - pos;
+                if (pos + len > frames.len) return;
+                pos += @intCast(len);
+                continue;
+            }
+            if (b == 0x30 or b == 0x31) {
+                pos += 1;
+                const data = if (b == 0x31) blk: {
+                    const len = bolt.quic.readVarint(frames, &pos) catch return;
+                    if (pos + len > frames.len) return;
+                    const bytes = frames[pos..][0..@intCast(len)];
+                    pos += @intCast(len);
+                    break :blk bytes;
+                } else blk: {
+                    const bytes = frames[pos..];
+                    pos = frames.len;
+                    break :blk bytes;
+                };
+                const at = self.dgram_bytes.items.len;
+                try self.dgram_bytes.appendSlice(testing.allocator, data);
+                try self.dgrams.append(testing.allocator, .{ .at = at, .len = data.len });
+                continue;
+            }
+            if (b == 0x04 or b == 0x05) {
+                pos += 1;
+                _ = bolt.quic.readVarint(frames, &pos) catch return;
+                _ = bolt.quic.readVarint(frames, &pos) catch return;
+                if (b == 0x04) _ = bolt.quic.readVarint(frames, &pos) catch return;
+                continue;
+            }
+            if (!(bolt.quic.skipAuxFrame(frames, &pos) catch return)) return;
+        }
+    }
+
+    fn sendDatagram(self: *Peer, dgram: []const u8) !void {
+        var pkt: [1200]u8 = undefined;
+        pkt[0] = 0x31;
+        const ln = try bolt.quic.writeVarint(pkt[1..], dgram.len);
+        @memcpy(pkt[1 + ln ..][0..dgram.len], dgram);
+        try self.packet(pkt[0 .. 1 + ln + dgram.len]);
+    }
+
+    fn datagram(self: *Peer, index: usize) []const u8 {
+        const span = self.dgrams.items[index];
+        return self.dgram_bytes.items[span.at..][0..span.len];
     }
 
     /// Continue stream `id` where the last send on it stopped.
@@ -782,4 +843,237 @@ test "an aliased token grants what the raw token does, and an unknown alias is r
     try bob.expectError(try bob.subscribeAs("camera", .{ .value = try mint(&other, "carol") }), 0, message.err_unauthorized);
     _ = try bob.subscribeAs("camera", .{ .register = .{ .alias = 2, .value = both } });
     try testing.expectEqual(@as(?u64, message.close_token_duplicate), bob.closed);
+}
+
+test "object properties survive subgroup and datagram delivery, and a truncated block is dropped" {
+    try open();
+    defer room.shutdown();
+    var alice = try Peer.join("alice");
+    defer alice.close();
+    var bob = try Peer.join("bob");
+    defer bob.close();
+
+    const camera = try alice.publish("camera");
+    _ = try bob.subscribe("alice", "camera");
+
+    const props = [_]u8{ 0x02, 0x01, 0x7f };
+    var wire: [128]u8 = undefined;
+    const n = try object.writeStream(&wire, .{
+        .alias = camera,
+        .group = 1,
+        .object_id = 0,
+        .properties = &props,
+        .payload = "sub",
+        .first_object = true,
+    });
+    const stream_id = alice.next_uni;
+    alice.next_uni += 4;
+    try alice.send(stream_id, wire[0..n], true);
+
+    var dgram: [128]u8 = undefined;
+    const dn = try object.writeObjectDatagram(&dgram, .{
+        .alias = camera,
+        .group = 1,
+        .object_id = 1,
+        .properties = &props,
+        .payload = "dg",
+    });
+    try alice.sendDatagram(dgram[0..dn]);
+
+    // Truncated property block in a subgroup stream (claims 5 property bytes, ends after 1).
+    var bad: [32]u8 = undefined;
+    var bn = try codec.writeVi(&bad, 0x31);
+    bn += try codec.writeVi(bad[bn..], camera);
+    bn += try codec.writeVi(bad[bn..], 2);
+    bn += try codec.writeVi(bad[bn..], 0);
+    bn += try codec.writeVi(bad[bn..], 5);
+    bad[bn] = 0xaa;
+    bn += 1;
+    const bad_stream = alice.next_uni;
+    alice.next_uni += 4;
+    try alice.send(bad_stream, bad[0..bn], true);
+
+    // Truncated property block in a datagram.
+    var bad_dg: [32]u8 = undefined;
+    var bdn = try codec.writeVi(&bad_dg, 0x09);
+    bdn += try codec.writeVi(bad_dg[bdn..], camera);
+    bdn += try codec.writeVi(bad_dg[bdn..], 2);
+    bdn += try codec.writeVi(bad_dg[bdn..], 1);
+    bdn += try codec.writeVi(bad_dg[bdn..], 4);
+    bad_dg[bdn] = 0xbb;
+    bdn += 1;
+    try alice.sendDatagram(bad_dg[0..bdn]);
+
+    try bob.drain();
+    var buf: [256]u8 = undefined;
+    const got_stream = try bob.stream(7, &buf);
+    try testing.expect(got_stream.fin);
+    const got_sub = try object.readSubgroup(got_stream.data);
+    try testing.expectEqualStrings("sub", got_sub.payload);
+    try testing.expectEqualSlices(u8, &props, got_sub.properties);
+    // No second subgroup stream arrived from the truncated object.
+    try testing.expectEqual(@as(usize, 0), (try bob.stream(11, &buf)).data.len);
+
+    try testing.expectEqual(@as(usize, 1), bob.dgrams.items.len);
+    const got_dg = try object.readDatagram(bob.datagram(0));
+    try testing.expectEqualStrings("dg", got_dg.payload);
+    try testing.expectEqualSlices(u8, &props, got_dg.properties);
+}
+
+test "one subgroup stream carries several objects, and a truncated second waits for more bytes" {
+    try open();
+    defer room.shutdown();
+    var alice = try Peer.join("alice");
+    defer alice.close();
+    var bob = try Peer.join("bob");
+    defer bob.close();
+
+    const camera = try alice.publish("camera");
+    _ = try bob.subscribe("alice", "camera");
+
+    // Header (subgroup 0, default priority, first object) + object 0 ("one") + object 1 ("two").
+    var raw: [128]u8 = undefined;
+    var n = try codec.writeVi(&raw, 0x70);
+    n += try codec.writeVi(raw[n..], camera);
+    n += try codec.writeVi(raw[n..], 4);
+    n += try codec.writeVi(raw[n..], 0);
+    n += try codec.writeBytes(raw[n..], "one");
+    const split = n + 2; // cuts into object 1's payload
+    n += try codec.writeVi(raw[n..], 0); // delta 0 => object_id = 1
+    n += try codec.writeBytes(raw[n..], "two");
+
+    const id = alice.next_uni;
+    alice.next_uni += 4;
+    try alice.send(id, raw[0..split], false);
+    try bob.expectObjects("one");
+
+    try alice.send(id, raw[split..n], true);
+    try bob.expectObjects("one two");
+}
+
+test "nonzero subgroup ids stay distinct in the same group" {
+    try open();
+    defer room.shutdown();
+    var alice = try Peer.join("alice");
+    defer alice.close();
+    var bob = try Peer.join("bob");
+    defer bob.close();
+
+    const camera = try alice.publish("camera");
+    _ = try bob.subscribe("alice", "camera");
+
+    var wire: [128]u8 = undefined;
+    const n0 = try object.writeStream(&wire, .{ .alias = camera, .group = 3, .subgroup = 0, .object_id = 0, .payload = "base" });
+    const s0 = alice.next_uni;
+    alice.next_uni += 4;
+    try alice.send(s0, wire[0..n0], true);
+
+    const n1 = try object.writeStream(&wire, .{ .alias = camera, .group = 3, .subgroup = 1, .object_id = 1, .payload = "enh" });
+    const s1 = alice.next_uni;
+    alice.next_uni += 4;
+    try alice.send(s1, wire[0..n1], true);
+
+    try bob.drain();
+    var buf0: [256]u8 = undefined;
+    var buf1: [256]u8 = undefined;
+    const o0 = try object.readSubgroup((try bob.stream(7, &buf0)).data);
+    const o1 = try object.readSubgroup((try bob.stream(11, &buf1)).data);
+    try testing.expectEqual(@as(u64, 0), o0.subgroup);
+    try testing.expectEqualStrings("base", o0.payload);
+    try testing.expectEqual(@as(u64, 1), o1.subgroup);
+    try testing.expectEqualStrings("enh", o1.payload);
+}
+
+test "end of group is stored and forwarded on a subgroup and on a datagram" {
+    try open();
+    defer room.shutdown();
+    var alice = try Peer.join("alice");
+    defer alice.close();
+    var bob = try Peer.join("bob");
+    defer bob.close();
+
+    const camera = try alice.publish("camera");
+    _ = try bob.subscribe("alice", "camera");
+
+    // Two objects on one subgroup stream with the END_OF_GROUP flag (0x08).
+    var raw: [128]u8 = undefined;
+    var n = try codec.writeVi(&raw, 0x38);
+    n += try codec.writeVi(raw[n..], camera);
+    n += try codec.writeVi(raw[n..], 1);
+    n += try codec.writeVi(raw[n..], 0);
+    n += try codec.writeBytes(raw[n..], "first");
+    n += try codec.writeVi(raw[n..], 0);
+    n += try codec.writeBytes(raw[n..], "last");
+    const sid = alice.next_uni;
+    alice.next_uni += 4;
+    try alice.send(sid, raw[0..n], true);
+
+    // Datagram with end_of_group.
+    var dg: [64]u8 = undefined;
+    const dn = try object.writeObjectDatagram(&dg, .{
+        .alias = camera,
+        .group = 2,
+        .object_id = 0,
+        .payload = "fin",
+        .end_of_group = true,
+    });
+    try alice.sendDatagram(dg[0..dn]);
+
+    try bob.drain();
+    var buf0: [256]u8 = undefined;
+    var buf1: [256]u8 = undefined;
+    const first = try object.readSubgroup((try bob.stream(7, &buf0)).data);
+    const second = try object.readSubgroup((try bob.stream(11, &buf1)).data);
+    try testing.expect(!first.end_of_group);
+    try testing.expectEqualStrings("first", first.payload);
+    try testing.expect(second.end_of_group);
+    try testing.expectEqualStrings("last", second.payload);
+
+    try testing.expectEqual(@as(usize, 1), bob.dgrams.items.len);
+    const got_dg = try object.readDatagram(bob.datagram(0));
+    try testing.expect(got_dg.end_of_group);
+    try testing.expectEqualStrings("fin", got_dg.payload);
+
+    // Late subscriber sees the stored end-of-group bit too.
+    var carol = try Peer.join("carol");
+    defer carol.close();
+    _ = try carol.subscribe("alice", "camera");
+    try carol.drain();
+    var buf2: [256]u8 = undefined;
+    const stored = try object.readSubgroup((try carol.stream(7, &buf2)).data);
+    try testing.expect(stored.end_of_group);
+    try testing.expectEqualStrings("fin", stored.payload);
+}
+
+test "a status datagram is stored and forwarded, and status plus end of group is dropped" {
+    try open();
+    defer room.shutdown();
+    var alice = try Peer.join("alice");
+    defer alice.close();
+    var bob = try Peer.join("bob");
+    defer bob.close();
+
+    const camera = try alice.publish("camera");
+    _ = try bob.subscribe("alice", "camera");
+
+    var dg: [64]u8 = undefined;
+    const n = try object.writeObjectDatagram(&dg, .{
+        .alias = camera,
+        .group = 5,
+        .object_id = 3,
+        .status = object.status_end_of_group,
+    });
+    try alice.sendDatagram(dg[0..n]);
+
+    // Illegal status + end_of_group datagram (0x20 | 0x02 | 0x08).
+    dg[0] |= 0x02;
+    try alice.sendDatagram(dg[0..n]);
+
+    try bob.drain();
+    try testing.expectEqual(@as(usize, 1), bob.dgrams.items.len);
+    const got = try object.readDatagram(bob.datagram(0));
+    try testing.expectEqual(@as(u64, 5), got.group);
+    try testing.expectEqual(@as(u64, 3), got.object_id);
+    try testing.expectEqual(@as(?u64, object.status_end_of_group), got.status);
+    try testing.expectEqual(@as(usize, 0), got.payload.len);
 }

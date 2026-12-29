@@ -19,6 +19,8 @@ pub const Subscribed = struct {
 pub const Ingested = struct {
     subscribers: usize,
     wire_len: usize,
+    /// The alias subscribers know the track by.
+    alias: u64,
 };
 
 pub const Fetched = struct {
@@ -38,8 +40,10 @@ pub const Hooks = struct {
     fetch: *const fn (session: u32, publisher: []const u8, track: []const u8, range: message.FetchRange, dst: []u8) anyerror!Fetched,
     /// Objects of the current group that follow the one just sent on subscribe.
     deliverTail: *const fn (session: u32, track: u16) void,
-    /// `alias` is the track alias from the subgroup header or object datagram.
-    ingestAlias: *const fn (session: u32, alias: u64, group: u64, object_id: u64, payload: []const u8, subs: []u32, wire: []u8) anyerror!Ingested,
+    /// `obj.alias` is the track alias from the subgroup header or object datagram.
+    ingestAlias: *const fn (session: u32, obj: object.Object, subs: []u32, wire: []u8) anyerror!Ingested,
+    /// The subgroup stream that ended the group is done. This was its last object.
+    endGroup: *const fn (session: u32, alias: u64, group: u64, object_id: u64) void,
     /// PUBLISH_DONE on the request stream that announced `track`.
     endTrack: *const fn (session: u32, track: []const u8) anyerror!void,
     /// STOP_SENDING or RESET_STREAM on the SUBSCRIBE request stream.
@@ -134,7 +138,8 @@ const max_links = 128;
 const max_streams = 48;
 const done_streams = 64;
 const no_stream = std.math.maxInt(u64);
-const stream_cap = relay.max_payload + 128;
+/// One whole object, and what one more packet can add behind it.
+const stream_cap = relay.max_payload + 128 + 1500;
 /// One QUIC packet can carry about this much STREAM payload. The rest waits for the next packet.
 const quic_chunk = 1000;
 /// Packets `push` sends to one connection in a row.
@@ -151,6 +156,10 @@ const Stream = struct {
     fin: bool = false,
     /// A message on this stream was already handled.
     begun: bool = false,
+    /// Set once a subgroup header was read. The objects behind it follow in `bytes`.
+    head: ?object.Header = null,
+    /// The object id last read from a subgroup stream.
+    last: ?u64 = null,
     bytes: [stream_cap]u8 = undefined,
 };
 
@@ -456,12 +465,12 @@ fn onStream(visit: anytype, slice: bolt.quic.StreamSlice) void {
 fn onDatagram(visit: anytype, data: []const u8) void {
     if (!visit.link.joined) return;
     const got = object.readDatagram(data) catch return;
-    deliver(visit, got.alias, got.group, got.object_id, got.payload, true);
+    deliver(visit, got, true);
 }
 
 fn pull(visit: anytype, stream: *Stream) void {
     const id = stream.id;
-    if (id % 4 == 2 and (stream.len == 0 or stream.bytes[0] < 128)) {
+    if (id % 4 == 2 and (stream.head != null or stream.len == 0 or stream.bytes[0] < 128)) {
         pullObject(visit, stream);
         return;
     }
@@ -822,28 +831,50 @@ fn handlePublishDone(visit: anytype, stream_id: u64, body: []const u8) void {
     clearPub(visit.link, stream_id);
 }
 
+/// Fan out every whole object the stream holds. The rest of one waits for more bytes.
 fn pullObject(visit: anytype, stream: *Stream) void {
     if (!visit.link.joined) return;
-    const got = object.readSubgroup(stream.bytes[0..stream.len]) catch return;
-    stream.len = 0;
-    deliver(visit, got.alias, got.group, got.object_id, got.payload, false);
+    const bytes = stream.bytes[0..stream.len];
+    var at: usize = 0;
+    pullObjects(visit, stream, bytes, &at) catch |err| {
+        // Nothing behind an unreadable object can be read.
+        if (err != error.Truncated) return endStream(visit.link, stream.id);
+    };
+    std.mem.copyForwards(u8, stream.bytes[0 .. bytes.len - at], bytes[at..]);
+    stream.len = @intCast(bytes.len - at);
 }
 
-fn deliver(visit: anytype, alias: u64, group: u64, object_id: u64, payload: []const u8, as_datagram: bool) void {
+fn pullObjects(visit: anytype, stream: *Stream, bytes: []const u8, at: *usize) object.Error!void {
+    if (stream.head == null) {
+        var pos: usize = 0;
+        stream.head = try object.readHeader(bytes, &pos);
+        at.* = pos;
+    }
+    const head = &stream.head.?;
+    while (at.* < bytes.len) {
+        var pos = at.*;
+        var obj = try object.readNext(bytes, &pos, head, stream.last);
+        at.* = pos;
+        stream.last = obj.object_id;
+        obj.end_of_group = head.end_of_group and stream.fin and pos == bytes.len;
+        deliver(visit, obj, false);
+        if (obj.end_of_group) return;
+    }
+    // The end came after the last object went out. A later subscriber or HTTP poll still sees it.
+    if (stream.fin and head.end_of_group) if (stream.last) |last| {
+        visit.api.endGroup(visit.link.session, head.alias, head.group, last);
+    };
+}
+
+fn deliver(visit: anytype, obj: object.Object, as_datagram: bool) void {
     var subs: [16]u32 = undefined;
     var wire: [relay.slot_size]u8 = undefined;
-    const ingested = visit.api.ingestAlias(
-        visit.link.session,
-        alias,
-        group,
-        object_id,
-        payload,
-        &subs,
-        &wire,
-    ) catch return;
+    const ingested = visit.api.ingestAlias(visit.link.session, obj, &subs, &wire) catch return;
     if (as_datagram) {
         var dgram: [1100]u8 = undefined;
-        if (object.writeDatagram(&dgram, alias, group, object_id, payload)) |n| {
+        var own = obj;
+        own.alias = ingested.alias;
+        if (object.writeObjectDatagram(&dgram, own)) |n| {
             sendDatagram(visit, subs[0..ingested.subscribers], dgram[0..n]);
             return;
         } else |_| {}

@@ -1,6 +1,6 @@
 # zstreamkit waves
 
-This file is the plan for waves `051` through `150`. `051` through `100` finish the MoQ relay. `101` through `150` add browser video and a built-in TURN server. Waves `001` through `006`, `027`, `029`, `033`, `034`, `046`, `051` through `063`, `080`, `081`, and `108` through `111` landed.
+This file is the plan for waves `051` through `150`. `051` through `100` finish the MoQ relay. `101` through `150` add browser video and a built-in TURN server. Waves `001` through `006`, `027`, `029`, `033`, `034`, `046`, `051` through `068`, `080`, `081`, and `108` through `111` landed.
 
 Do not restore `specs/`, `.specify/`, or a Spec Kit tree. Tests stay in Zig sources. A wave lands with `zig build test`. A change to fanout, buffering, or the QUIC bind also runs the live probe it touches. A new flag defaults off. Docs for a wave name what the caller sends and what the relay returns.
 
