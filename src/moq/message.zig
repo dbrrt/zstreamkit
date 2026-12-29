@@ -1,7 +1,10 @@
 const std = @import("std");
 const wire = @import("wire.zig");
+const param = @import("param.zig");
 
-pub const Error = wire.Error;
+pub const Error = param.Error;
+pub const Params = param.Params;
+pub const Location = param.Location;
 
 pub const setup_type: u64 = 0x2F00;
 pub const goaway_type: u64 = 0x10;
@@ -12,6 +15,13 @@ pub const request_error_type: u64 = 0x05;
 pub const request_ok_type: u64 = 0x07;
 pub const publish_done_type: u64 = 0x0B;
 pub const track_status_type: u64 = 0x0D;
+pub const publish_namespace_type: u64 = 0x06;
+pub const namespace_type: u64 = 0x08;
+pub const namespace_done_type: u64 = 0x0E;
+pub const publish_skipped_type: u64 = 0x0F;
+pub const publish_state_notify_type: u64 = 0x22;
+pub const subscribe_namespace_type: u64 = 0x50;
+pub const subscribe_tracks_type: u64 = 0x51;
 pub const fetch_type: u64 = 0x16;
 pub const publish_type: u64 = 0x1D;
 pub const fetch_header_type: u64 = 0x05;
@@ -25,12 +35,6 @@ pub const implementation_option: u64 = 0x07;
 pub const max_request_updates_option: u64 = 0x08;
 pub const max_control_message_size_option: u64 = 0x0A;
 
-pub const subscriber_priority_param: u64 = 0x20;
-pub const location_filter_param: u64 = 0x21;
-pub const paused_param: u64 = 0x11;
-pub const expires_param: u64 = 0x08;
-pub const largest_object_param: u64 = 0x09;
-
 /// What a new subscriber receives from objects already published.
 /// `latest` is the default. `current_group` is LOCATION_FILTER 0x01 with StartGroup 1.
 pub const SubscribeFilter = enum { latest, current_group };
@@ -43,6 +47,14 @@ pub const err_unavailable: u64 = 0xA;
 pub const err_does_not_exist: u64 = 0x10;
 pub const err_invalid_range: u64 = 0x11;
 pub const err_malformed_track: u64 = 0x12;
+pub const err_excessive_load: u64 = 0x9;
+pub const err_namespace_too_large: u64 = 0x31;
+pub const err_invalid_filter: u64 = 0x36;
+
+/// PUBLISH_DONE status when the publisher ended the track.
+pub const done_track_ended: u64 = 0x2;
+/// PUBLISH_DONE stream count when the sender did not count them.
+pub const streams_unknown: u64 = std.math.maxInt(u64);
 
 pub const implementation_name = "zstreamkit/0.1";
 pub const default_max_control: u64 = 65535;
@@ -181,8 +193,9 @@ pub const TrackView = struct {
     field_count: u8 = 0,
     track: []const u8 = "",
     alias: u64 = 0,
-    priority: ?u64 = null,
+    priority: ?u8 = null,
     filter: SubscribeFilter = .latest,
+    params: Params = .{},
     properties: []const u8 = &.{},
 };
 
@@ -204,108 +217,62 @@ fn readTrackName(buf: []const u8, pos: *usize) Error!TrackView {
     return view;
 }
 
-fn writeParamCount(dst: []u8, priority: ?u64) Error!usize {
-    var n = try wire.writeVi(dst, if (priority == null) 0 else 1);
-    if (priority) |p| {
-        var prev: u64 = 0;
-        n += try wire.writeKvpInt(dst[n..], &prev, subscriber_priority_param, p);
-    }
-    return n;
-}
-
-pub const Params = struct {
-    priority: ?u64 = null,
-    filter: SubscribeFilter = .latest,
-    filter_set: bool = false,
-    paused: ?bool = null,
-    range: FetchRange = .{},
-};
-
 pub const FetchRange = struct {
     start_group: u64 = 0,
     start_object: u64 = 0,
+    /// Null ends at the largest object.
     end_group: ?u64 = null,
+    /// Null with an end group means the whole of that group.
     end_object: ?u64 = null,
-};
+    /// Groups back from the next one. Set when the start depends on the largest object.
+    relative: ?u64 = null,
 
-fn readParams(buf: []const u8, pos: *usize, priority: *?u64, filter: *SubscribeFilter) Error!void {
-    var params: Params = .{ .priority = priority.*, .filter = filter.* };
-    try readParamSet(buf, pos, &params);
-    priority.* = params.priority;
-    filter.* = params.filter;
-}
-
-fn readParamSet(buf: []const u8, pos: *usize, params: *Params) Error!void {
-    const count = try wire.readVi(buf, pos);
-    var prev: u64 = 0;
-    var i: u64 = 0;
-    while (i < count) : (i += 1) {
-        const kvp = try wire.readKvp(buf, pos, &prev);
-        if (kvp.type_id == subscriber_priority_param) params.priority = kvp.int;
-        if (kvp.type_id == paused_param and kvp.odd and kvp.bytes.len == 1) params.paused = kvp.bytes[0] != 0;
-        if (kvp.type_id == location_filter_param and kvp.odd) {
-            params.filter = readLocationFilter(kvp.bytes);
-            params.filter_set = true;
-            params.range = readFetchRange(kvp.bytes);
-        }
-    }
-}
-
-fn readFetchRange(bytes: []const u8) FetchRange {
-    var pos: usize = 0;
-    const kind = wire.readVi(bytes, &pos) catch return .{};
-    if (kind == 0x04) {
-        const start_group = wire.readVi(bytes, &pos) catch return .{};
-        const start_object = wire.readVi(bytes, &pos) catch return .{};
-        const end_delta = wire.readVi(bytes, &pos) catch return .{};
-        const end_object = wire.readVi(bytes, &pos) catch return .{};
-        return .{
-            .start_group = start_group,
-            .start_object = start_object,
-            .end_group = start_group + end_delta,
-            .end_object = end_object,
+    pub fn of(filter: param.Filter) FetchRange {
+        return switch (filter) {
+            .none => .{},
+            .relative => |back| .{ .relative = back },
+            .next => .{ .relative = 0 },
+            .start => |loc| .{ .start_group = loc.group, .start_object = loc.object },
+            .groups => |span| .{ .start_group = span.start.group, .start_object = span.start.object, .end_group = span.end, .end_object = std.math.maxInt(u64) },
+            .range => |span| .{ .start_group = span.start.group, .start_object = span.start.object, .end_group = span.end.group, .end_object = span.end.object },
         };
     }
-    if (kind == 0x02) {
-        const start_group = wire.readVi(bytes, &pos) catch return .{};
-        const start_object = wire.readVi(bytes, &pos) catch return .{};
-        return .{ .start_group = start_group, .start_object = start_object };
+
+    /// Fix a relative start to the largest object of the track.
+    pub fn resolve(self: FetchRange, largest: ?Location) FetchRange {
+        const back = self.relative orelse return self;
+        const next = if (largest) |loc| loc.group +| 1 else 0;
+        return .{ .start_group = next -| back, .end_group = self.end_group, .end_object = self.end_object };
     }
-    return .{};
+};
+
+fn readParams(buf: []const u8, pos: *usize, view: *TrackView) Error!void {
+    view.params = try param.read(buf, pos);
+    view.priority = view.params.priority;
+    if (view.params.location) |filter| {
+        if (filter == .relative and filter.relative == 1) view.filter = .current_group;
+    }
 }
 
-fn readLocationFilter(bytes: []const u8) SubscribeFilter {
-    var pos: usize = 0;
-    const kind = wire.readVi(bytes, &pos) catch return .latest;
-    if (kind != 0x01) return .latest;
-    const start = wire.readVi(bytes, &pos) catch return .latest;
-    if (start == 1) return .current_group;
-    return .latest;
-}
-
-pub fn writeSubscribe(dst: []u8, request_id: u64, fields: []const []const u8, track: []const u8, priority: ?u64) Error!usize {
-    var body: [2048]u8 = undefined;
-    var n = try wire.writeVi(&body, request_id);
-    n += try writeTrackName(body[n..], fields, track);
-    n += try writeParamCount(body[n..], priority);
-    return frame(dst, subscribe_type, body[0..n]);
+pub fn writeSubscribe(dst: []u8, request_id: u64, fields: []const []const u8, track: []const u8, priority: ?u8) Error!usize {
+    return writeSubscribeWith(dst, request_id, fields, track, .{ .priority = priority });
 }
 
 /// LOCATION_FILTER relative start 1: the first object of the current group, then the live tail.
 pub fn writeSubscribeGroup(dst: []u8, request_id: u64, fields: []const []const u8, track: []const u8) Error!usize {
+    return writeSubscribeWith(dst, request_id, fields, track, .{ .location = .{ .relative = 1 } });
+}
+
+pub fn writeSubscribeWith(dst: []u8, request_id: u64, fields: []const []const u8, track: []const u8, params: Params) Error!usize {
+    return writeRequest(dst, subscribe_type, request_id, fields, track, params);
+}
+
+fn writeRequest(dst: []u8, type_id: u64, request_id: u64, fields: []const []const u8, track: []const u8, params: Params) Error!usize {
     var body: [2048]u8 = undefined;
     var n = try wire.writeVi(&body, request_id);
     n += try writeTrackName(body[n..], fields, track);
-    var filt: [16]u8 = undefined;
-    var fnn = try wire.writeVi(&filt, 0x01);
-    fnn += try wire.writeVi(filt[fnn..], 1);
-    var param: [32]u8 = undefined;
-    var pn = try wire.writeVi(&param, 1);
-    var prev: u64 = 0;
-    pn += try wire.writeKvpBytes(param[pn..], &prev, location_filter_param, filt[0..fnn]);
-    @memcpy(body[n..][0..pn], param[0..pn]);
-    n += pn;
-    return frame(dst, subscribe_type, body[0..n]);
+    n += try param.write(body[n..], params);
+    return frame(dst, type_id, body[0..n]);
 }
 
 pub fn readSubscribe(body: []const u8) Error!TrackView {
@@ -313,29 +280,15 @@ pub fn readSubscribe(body: []const u8) Error!TrackView {
     const request_id = try wire.readVi(body, &pos);
     var view = try readTrackName(body, &pos);
     view.request_id = request_id;
-    try readParams(body, &pos, &view.priority, &view.filter);
+    try readParams(body, &pos, &view);
     if (pos != body.len) return error.Malformed;
     return view;
 }
 
-pub const Location = struct {
-    group: u64,
-    object: u64,
-};
-
 pub fn writeSubscribeOk(dst: []u8, alias: u64, expires: ?u64, largest: ?Location) Error!usize {
     var body: [256]u8 = undefined;
     var n = try wire.writeVi(&body, alias);
-    const count: u64 = @as(u64, if (expires != null) 1 else 0) + @as(u64, if (largest != null) 1 else 0);
-    n += try wire.writeVi(body[n..], count);
-    var prev: u64 = 0;
-    if (expires) |exp| n += try wire.writeKvpInt(body[n..], &prev, expires_param, exp);
-    if (largest) |loc| {
-        var loc_buf: [32]u8 = undefined;
-        var ln = try wire.writeVi(&loc_buf, loc.group);
-        ln += try wire.writeVi(loc_buf[ln..], loc.object);
-        n += try wire.writeKvpBytes(body[n..], &prev, largest_object_param, loc_buf[0..ln]);
-    }
+    n += try param.write(body[n..], .{ .expires = expires, .largest = largest });
     return frame(dst, subscribe_ok_type, body[0..n]);
 }
 
@@ -348,35 +301,21 @@ pub const SubscribeOk = struct {
 
 pub fn readSubscribeOk(body: []const u8) Error!SubscribeOk {
     var pos: usize = 0;
-    var ok: SubscribeOk = .{ .alias = try wire.readVi(body, &pos) };
-    const count = try wire.readVi(body, &pos);
-    var prev: u64 = 0;
-    var i: u64 = 0;
-    while (i < count) : (i += 1) {
-        const kvp = try wire.readKvp(body, &pos, &prev);
-        switch (kvp.type_id) {
-            expires_param => ok.expires = kvp.int,
-            largest_object_param => {
-                if (!kvp.odd) return error.Malformed;
-                var lp: usize = 0;
-                const group = try wire.readVi(kvp.bytes, &lp);
-                const object = try wire.readVi(kvp.bytes, &lp);
-                if (lp != kvp.bytes.len) return error.Malformed;
-                ok.largest = .{ .group = group, .object = object };
-            },
-            else => {},
-        }
-    }
-    ok.properties = body[pos..];
-    return ok;
+    const alias = try wire.readVi(body, &pos);
+    const params = try param.read(body, &pos);
+    return .{ .alias = alias, .expires = params.expires, .largest = params.largest, .properties = body[pos..] };
 }
 
 pub fn writePublish(dst: []u8, request_id: u64, fields: []const []const u8, track: []const u8, alias: u64) Error!usize {
+    return writePublishWith(dst, request_id, fields, track, alias, .{});
+}
+
+pub fn writePublishWith(dst: []u8, request_id: u64, fields: []const []const u8, track: []const u8, alias: u64, params: Params) Error!usize {
     var body: [2048]u8 = undefined;
     var n = try wire.writeVi(&body, request_id);
     n += try writeTrackName(body[n..], fields, track);
     n += try wire.writeVi(body[n..], alias);
-    n += try wire.writeVi(body[n..], 0);
+    n += try param.write(body[n..], params);
     return frame(dst, publish_type, body[0..n]);
 }
 
@@ -386,44 +325,88 @@ pub fn readPublish(body: []const u8) Error!TrackView {
     var view = try readTrackName(body, &pos);
     view.request_id = request_id;
     view.alias = try wire.readVi(body, &pos);
-    try readParams(body, &pos, &view.priority, &view.filter);
+    try readParams(body, &pos, &view);
     view.properties = body[pos..];
     return view;
 }
 
 pub fn writeRequestOk(dst: []u8) Error!usize {
-    var body: [8]u8 = undefined;
-    const n = try wire.writeVi(&body, 0);
-    return frame(dst, request_ok_type, body[0..n]);
+    return writeRequestOkLargest(dst, null);
 }
 
 pub fn writeRequestOkLargest(dst: []u8, largest: ?Location) Error!usize {
     var body: [64]u8 = undefined;
-    var n = try wire.writeVi(&body, if (largest == null) 0 else 1);
-    if (largest) |loc| {
-        var loc_buf: [32]u8 = undefined;
-        var ln = try wire.writeVi(&loc_buf, loc.group);
-        ln += try wire.writeVi(loc_buf[ln..], loc.object);
-        var prev: u64 = 0;
-        n += try wire.writeKvpBytes(body[n..], &prev, largest_object_param, loc_buf[0..ln]);
-    }
+    const n = try param.write(&body, .{ .largest = largest });
     return frame(dst, request_ok_type, body[0..n]);
 }
 
 pub fn readRequestOk(body: []const u8) Error!?Location {
     var pos: usize = 0;
-    const count = try wire.readVi(body, &pos);
-    var prev: u64 = 0;
-    var largest: ?Location = null;
-    var i: u64 = 0;
-    while (i < count) : (i += 1) {
-        const kvp = try wire.readKvp(body, &pos, &prev);
-        if (kvp.type_id != largest_object_param) continue;
-        var lp: usize = 0;
-        const group = try wire.readVi(kvp.bytes, &lp);
-        largest = .{ .group = group, .object = try wire.readVi(kvp.bytes, &lp) };
-    }
-    return largest;
+    return (try param.read(body, &pos)).largest;
+}
+
+/// The largest object and the pause state of a subscription, sent without a request.
+pub fn writeStateNotify(dst: []u8, largest: ?Location, paused: ?bool) Error!usize {
+    var body: [64]u8 = undefined;
+    const n = try param.write(&body, .{ .largest = largest, .paused = paused });
+    return frame(dst, publish_state_notify_type, body[0..n]);
+}
+
+pub fn readStateNotify(body: []const u8) Error!Params {
+    var pos: usize = 0;
+    return param.read(body, &pos);
+}
+
+pub const NamespaceRequest = struct {
+    request_id: u64,
+    prefix: wire.Namespace,
+    /// The prefix as it was encoded.
+    raw: []const u8,
+    params: Params,
+};
+
+/// PUBLISH_NAMESPACE, SUBSCRIBE_NAMESPACE, or SUBSCRIBE_TRACKS. They share one layout.
+pub fn writeNamespaceRequest(dst: []u8, type_id: u64, request_id: u64, fields: []const []const u8, params: Params) Error!usize {
+    var body: [2048]u8 = undefined;
+    var n = try wire.writeVi(&body, request_id);
+    n += try wire.writeNamespace(body[n..], fields);
+    n += try param.write(body[n..], params);
+    return frame(dst, type_id, body[0..n]);
+}
+
+pub fn readNamespaceRequest(body: []const u8) Error!NamespaceRequest {
+    var pos: usize = 0;
+    const request_id = try wire.readVi(body, &pos);
+    const start = pos;
+    const prefix = try wire.readNamespace(body, &pos);
+    const raw = body[start..pos];
+    const params = try param.read(body, &pos);
+    if (pos != body.len) return error.Malformed;
+    return .{ .request_id = request_id, .prefix = prefix, .raw = raw, .params = params };
+}
+
+/// NAMESPACE or NAMESPACE_DONE. `suffix` is what follows the subscribed prefix.
+pub fn writeNamespaceNotice(dst: []u8, done: bool, suffix: []const []const u8) Error!usize {
+    var body: [2048]u8 = undefined;
+    var n = try wire.writeNamespace(&body, suffix);
+    if (!done) n += try wire.writeVi(body[n..], 0);
+    return frame(dst, if (done) namespace_done_type else namespace_type, body[0..n]);
+}
+
+pub fn readNamespaceNotice(body: []const u8) Error!wire.Namespace {
+    var pos: usize = 0;
+    return wire.readNamespace(body, &pos);
+}
+
+pub fn writePublishSkipped(dst: []u8, suffix: []const []const u8, track: []const u8) Error!usize {
+    var body: [2048]u8 = undefined;
+    const n = try writeTrackName(&body, suffix, track);
+    return frame(dst, publish_skipped_type, body[0..n]);
+}
+
+pub fn readPublishSkipped(body: []const u8) Error!TrackView {
+    var pos: usize = 0;
+    return readTrackName(body, &pos);
 }
 
 pub const RequestUpdate = struct {
@@ -431,46 +414,31 @@ pub const RequestUpdate = struct {
     params: Params,
 };
 
-pub fn writeRequestUpdate(dst: []u8, request_id: u64, priority: ?u64, filter: ?SubscribeFilter, paused: ?bool) Error!usize {
-    var body: [128]u8 = undefined;
+pub fn writeRequestUpdate(dst: []u8, request_id: u64, priority: ?u8, filter: ?SubscribeFilter, paused: ?bool) Error!usize {
+    return writeRequestUpdateWith(dst, request_id, .{
+        .priority = priority,
+        .paused = paused,
+        .location = if (filter) |kind| if (kind == .current_group) .{ .relative = 1 } else .none else null,
+    });
+}
+
+pub fn writeRequestUpdateWith(dst: []u8, request_id: u64, params: Params) Error!usize {
+    var body: [512]u8 = undefined;
     var n = try wire.writeVi(&body, request_id);
-    var count: u64 = 0;
-    if (paused != null) count += 1;
-    if (priority != null) count += 1;
-    if (filter != null) count += 1;
-    n += try wire.writeVi(body[n..], count);
-    var prev: u64 = 0;
-    if (paused) |on| n += try wire.writeKvpBytes(body[n..], &prev, paused_param, if (on) &[_]u8{1} else &[_]u8{0});
-    if (priority) |p| n += try wire.writeKvpInt(body[n..], &prev, subscriber_priority_param, p);
-    if (filter) |kind| {
-        var filt: [16]u8 = undefined;
-        var fnn: usize = 0;
-        if (kind == .current_group) {
-            fnn = try wire.writeVi(&filt, 0x01);
-            fnn += try wire.writeVi(filt[fnn..], 1);
-        } else {
-            fnn = try wire.writeVi(&filt, 0x00);
-        }
-        n += try wire.writeKvpBytes(body[n..], &prev, location_filter_param, filt[0..fnn]);
-    }
+    n += try param.write(body[n..], params);
     return frame(dst, request_update_type, body[0..n]);
 }
 
 pub fn readRequestUpdate(body: []const u8) Error!RequestUpdate {
     var pos: usize = 0;
     const request_id = try wire.readVi(body, &pos);
-    var params: Params = .{};
-    try readParamSet(body, &pos, &params);
+    const params = try param.read(body, &pos);
     if (pos != body.len) return error.Malformed;
     return .{ .request_id = request_id, .params = params };
 }
 
 pub fn writeTrackStatus(dst: []u8, request_id: u64, fields: []const []const u8, track: []const u8) Error!usize {
-    var body: [2048]u8 = undefined;
-    var n = try wire.writeVi(&body, request_id);
-    n += try writeTrackName(body[n..], fields, track);
-    n += try wire.writeVi(body[n..], 0);
-    return frame(dst, track_status_type, body[0..n]);
+    return writeRequest(dst, track_status_type, request_id, fields, track, .{});
 }
 
 pub fn readTrackStatus(body: []const u8) Error!TrackView {
@@ -478,27 +446,20 @@ pub fn readTrackStatus(body: []const u8) Error!TrackView {
 }
 
 pub fn writeFetch(dst: []u8, request_id: u64, fields: []const []const u8, track: []const u8, range: ?FetchRange) Error!usize {
-    var body: [2048]u8 = undefined;
-    var n = try wire.writeVi(&body, request_id);
-    n += try writeTrackName(body[n..], fields, track);
-    if (range) |got| {
-        n += try wire.writeVi(body[n..], 1);
-        var filt: [48]u8 = undefined;
-        var fnn = try wire.writeVi(&filt, 0x04);
-        fnn += try wire.writeVi(filt[fnn..], got.start_group);
-        fnn += try wire.writeVi(filt[fnn..], got.start_object);
-        const end_group = got.end_group orelse got.start_group;
-        fnn += try wire.writeVi(filt[fnn..], end_group - got.start_group);
-        fnn += try wire.writeVi(filt[fnn..], got.end_object orelse 0);
-        var prev: u64 = 0;
-        n += try wire.writeKvpBytes(body[n..], &prev, location_filter_param, filt[0..fnn]);
-    } else {
-        n += try wire.writeVi(body[n..], 0);
-    }
-    return frame(dst, fetch_type, body[0..n]);
+    return writeFetchWith(dst, request_id, fields, track, .{
+        .location = if (range) |got| .{ .range = .{
+            .start = .{ .group = got.start_group, .object = got.start_object },
+            .end = .{ .group = got.end_group orelse got.start_group, .object = got.end_object orelse 0 },
+        } } else null,
+    });
+}
+
+pub fn writeFetchWith(dst: []u8, request_id: u64, fields: []const []const u8, track: []const u8, params: Params) Error!usize {
+    return writeRequest(dst, fetch_type, request_id, fields, track, params);
 }
 
 pub const FetchView = struct {
+    params: Params,
     request_id: u64,
     fields: [wire.max_namespace_fields][]const u8,
     field_count: u8,
@@ -510,15 +471,15 @@ pub fn readFetch(body: []const u8) Error!FetchView {
     var pos: usize = 0;
     const request_id = try wire.readVi(body, &pos);
     const track = try readTrackName(body, &pos);
-    var params: Params = .{};
-    try readParamSet(body, &pos, &params);
+    const params = try param.read(body, &pos);
     if (pos != body.len) return error.Malformed;
     return .{
+        .params = params,
         .request_id = request_id,
         .fields = track.fields,
         .field_count = track.field_count,
         .track = track.track,
-        .range = params.range,
+        .range = FetchRange.of(params.location orelse .none),
     };
 }
 
@@ -745,7 +706,7 @@ test "SUBSCRIBE and PUBLISH round-trip a room track" {
     try std.testing.expectEqualStrings("demo", sub.fields[0]);
     try std.testing.expectEqualStrings("alice", sub.fields[1]);
     try std.testing.expectEqualStrings("camera", sub.track);
-    try std.testing.expectEqual(@as(u64, 2), sub.priority.?);
+    try std.testing.expectEqual(@as(u8, 2), sub.priority.?);
     try std.testing.expectEqual(SubscribeFilter.latest, sub.filter);
 
     const gn = try writeSubscribeGroup(&buf, 8, &fields, "camera");
@@ -772,8 +733,8 @@ test "SUBSCRIBE and PUBLISH round-trip a room track" {
     const update_msg = try readMessage(buf[0..un]);
     const update = try readRequestUpdate(update_msg.body);
     try std.testing.expectEqual(@as(u64, 9), update.request_id);
-    try std.testing.expectEqual(@as(u64, 3), update.params.priority.?);
-    try std.testing.expectEqual(SubscribeFilter.current_group, update.params.filter);
+    try std.testing.expectEqual(@as(u8, 3), update.params.priority.?);
+    try std.testing.expectEqual(@as(u64, 1), update.params.location.?.relative);
     try std.testing.expect(update.params.paused.?);
 
     const fn_ = try writeFetch(&buf, 4, &fields, "camera", .{ .start_group = 2, .start_object = 0, .end_group = 2, .end_object = 1 });

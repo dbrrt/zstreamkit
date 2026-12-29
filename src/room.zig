@@ -134,7 +134,23 @@ pub fn quicHooks() bind.Hooks {
         .endTrack = endTrackHook,
         .unsubscribe = unsubscribeHook,
         .depart = departHook,
+        .grants = grantsHook,
+        .tracks = tracksHook,
     };
+}
+
+fn grantsHook(session: u32) anyerror!bind.Grants {
+    lock();
+    defer unlock();
+    const owner = &hub.relay.sessions[session];
+    if (!owner.used) return error.NotFound;
+    return .{ .publish = owner.can_publish, .subscribe = owner.can_subscribe, .identity = owner.identity[0..owner.identity_len] };
+}
+
+fn tracksHook(session: u32) void {
+    lock();
+    defer unlock();
+    if (roomBySession(session)) |room| bind.syncTracks(&hub.relay, room.nameSlice());
 }
 
 fn unsubscribeHook(session: u32, publisher: []const u8, track: []const u8) anyerror!void {
@@ -191,6 +207,7 @@ threadlocal var catalog_text: [catalog_cap]u8 = undefined;
 threadlocal var catalog_wire: [relay_mod.slot_size]u8 = undefined;
 
 fn noteCatalog(room: *Room) void {
+    defer bind.syncTracks(&hub.relay, room.nameSlice());
     const session = ensureCatalog(room) orelse return;
     const body = writeCatalog(room.nameSlice(), &catalog_text);
     const idx = hub.relay.findOwned(session, catalog_track) catch return;
@@ -294,9 +311,10 @@ fn fetchHook(session: u32, publisher: []const u8, track: []const u8, range: @imp
     const owner = hub.relay.sessions[session];
     if (!owner.used or !owner.can_subscribe) return error.Forbidden;
     const idx = hub.relay.findTrack(owner.room[0..owner.room_len], publisher, track) orelse return error.NotFound;
+    const span = range.resolve(hub.relay.largest(idx));
     var slots: [relay_mod.ring]u8 = undefined;
-    const n = hub.relay.ringObjects(idx, range, &slots);
-    var origin = hub.relay.originIn(idx, range);
+    const n = hub.relay.ringObjects(idx, span, &slots);
+    var origin = hub.relay.originIn(idx, span);
     if (n == 0 and origin == null) return .{ .len = 0 };
     var used: usize = 0;
     var writer: @import("moq/message.zig").FetchWriter = .{};
@@ -312,7 +330,7 @@ fn fetchHook(session: u32, publisher: []const u8, track: []const u8, range: @imp
     if (origin != null) if (hub.relay.copyOrigin(idx, &slot_buf)) |wire| {
         used += try writeFetched(&writer, dst[used..], wire);
     };
-    return .{ .len = used, .largest = hub.relay.largestIn(idx, range) };
+    return .{ .len = used, .largest = hub.relay.largestIn(idx, span) };
 }
 
 /// One stored object, after an Unknown range when the relay no longer holds what came before it.
@@ -366,7 +384,7 @@ pub fn boot(gpa: std.mem.Allocator, api_key: []const u8, host: []const u8, port:
     hub.host_len = @intCast(host.len);
     hub.port = port;
     hub.gpa = gpa;
-    bind.reset();
+    try bind.reset();
     try hub.relay.alloc(gpa);
     hub.live = true;
 }

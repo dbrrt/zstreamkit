@@ -21,6 +21,7 @@ test {
     _ = wire_mod;
     _ = message_mod;
     _ = object_mod;
+    _ = @import("moq/param.zig");
     _ = relay_mod;
     _ = room_mod;
     _ = @import("udp.zig");

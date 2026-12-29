@@ -390,3 +390,237 @@ test "a publish whose alias another live track owns is refused" {
     try bob.expectObjects("kept");
     _ = try carol.expectOk(try carol.publishAs("mic", 10), 0);
 }
+
+/// Send a namespace request for `fields` and return its stream.
+fn askNamespace(peer: *Peer, type_id: u64, fields: []const []const u8) !u64 {
+    var body: [256]u8 = undefined;
+    return peer.request(body[0..try message.writeNamespaceRequest(&body, type_id, peer.requestId(), fields, .{})]);
+}
+
+fn expectNotice(peer: *Peer, id: u64, index: usize, type_id: u64, suffix: []const u8) !void {
+    var buf: [2048]u8 = undefined;
+    const msg = try peer.answer(id, index, &buf);
+    try testing.expectEqual(type_id, msg.type_id);
+    const got = try message.readNamespaceNotice(msg.body);
+    var text: [128]u8 = undefined;
+    var len: usize = 0;
+    for (got.fields[0..got.len]) |field| len += (try std.fmt.bufPrint(text[len..], "/{s}", .{field})).len;
+    try testing.expectEqualStrings(suffix, text[0..len]);
+}
+
+/// PUBLISH number `index` from the relay, on its own stream.
+fn expectPublished(peer: *Peer, index: usize, publisher: []const u8, track: []const u8) !u64 {
+    const id = 1 + 4 * @as(u64, index);
+    var buf: [1024]u8 = undefined;
+    const msg = try peer.answer(id, 0, &buf);
+    try testing.expectEqual(message.publish_type, msg.type_id);
+    const got = try message.readPublish(msg.body);
+    try testing.expectEqualStrings(publisher, got.fields[1]);
+    try testing.expectEqualStrings(track, got.track);
+    try testing.expectEqual(1 + 2 * @as(u64, index), got.request_id);
+    return id;
+}
+
+fn stopSending(peer: *Peer, id: u64) !void {
+    var frame: [16]u8 = undefined;
+    frame[0] = 0x05;
+    var n: usize = 1 + try bolt.quic.writeVarint(frame[1..], id);
+    frame[n] = 0;
+    n += 1;
+    try peer.packet(frame[0..n]);
+}
+
+test "a namespace is published once per session and ends with its done message" {
+    try open();
+    defer room.shutdown();
+    var alice = try Peer.join("alice");
+    defer alice.close();
+    var bob = try Peer.join("bob");
+    defer bob.close();
+
+    const offer = try askNamespace(&alice, message.publish_namespace_type, &.{ "demo", "alice" });
+    _ = try alice.expectOk(offer, 0);
+    const again = try askNamespace(&alice, message.publish_namespace_type, &.{ "demo", "alice" });
+    try alice.expectError(again, 0, message.err_not_supported);
+    const foreign = try askNamespace(&alice, message.publish_namespace_type, &.{"other"});
+    try alice.expectError(foreign, 0, message.err_unauthorized);
+
+    var body: [64]u8 = undefined;
+    try alice.send(offer, body[0..try message.writeNamespaceNotice(&body, true, &.{})], false);
+    const watch = try askNamespace(&bob, message.subscribe_namespace_type, &.{"demo"});
+    try bob.drain();
+    _ = try bob.expectOk(watch, 0);
+    var buf: [256]u8 = undefined;
+    try testing.expectError(error.Truncated, bob.answer(watch, 1, &buf));
+    const back = try askNamespace(&alice, message.publish_namespace_type, &.{ "demo", "alice" });
+    _ = try alice.expectOk(back, 0);
+}
+
+test "a namespace subscriber sees the current namespaces, each change, and nothing after it stops" {
+    try open();
+    defer room.shutdown();
+    var alice = try Peer.join("alice");
+    defer alice.close();
+    var carol = try Peer.join("carol");
+    defer carol.close();
+    var bob = try Peer.join("bob");
+    defer bob.close();
+
+    _ = try askNamespace(&alice, message.publish_namespace_type, &.{ "demo", "alice" });
+    const watch = try askNamespace(&bob, message.subscribe_namespace_type, &.{"demo"});
+    try bob.drain();
+    _ = try bob.expectOk(watch, 0);
+    try expectNotice(&bob, watch, 1, message.namespace_type, "/alice");
+
+    const offer = try askNamespace(&carol, message.publish_namespace_type, &.{ "demo", "carol" });
+    try bob.drain();
+    try expectNotice(&bob, watch, 2, message.namespace_type, "/carol");
+    try stopSending(&carol, offer);
+    try bob.drain();
+    try expectNotice(&bob, watch, 3, message.namespace_done_type, "/carol");
+    bind.onClose(alice.conn);
+    try bob.drain();
+    try expectNotice(&bob, watch, 4, message.namespace_done_type, "/alice");
+
+    try stopSending(&bob, watch);
+    _ = try askNamespace(&carol, message.publish_namespace_type, &.{ "demo", "carol" });
+    try bob.drain();
+    var buf: [1024]u8 = undefined;
+    try testing.expectError(error.Truncated, bob.answer(watch, 5, &buf));
+}
+
+test "a tracks subscriber gets PUBLISH for each track and stops with STOP_SENDING" {
+    try open();
+    defer room.shutdown();
+    var alice = try Peer.join("alice");
+    defer alice.close();
+    var bob = try Peer.join("bob");
+    defer bob.close();
+    const camera = try alice.publish("camera");
+    try alice.put(camera, 1, 0, "early");
+
+    const watch = try askNamespace(&bob, message.subscribe_tracks_type, &.{ "demo", "alice" });
+    try bob.drain();
+    _ = try bob.expectOk(watch, 0);
+    _ = try expectPublished(&bob, 0, "alice", "camera");
+    const mic = try alice.publish("mic");
+    try bob.drain();
+    const heard = try expectPublished(&bob, 1, "alice", "mic");
+    try alice.put(camera, 1, 1, "late");
+    try alice.put(mic, 1, 0, "sound");
+    try bob.expectObjects("early late sound");
+
+    // Ending one track finishes its stream. Cancelling the request keeps the tracks already published.
+    try stopSending(&bob, heard);
+    try stopSending(&bob, watch);
+    _ = try alice.publish("screen");
+    try alice.put(mic, 1, 1, "unheard");
+    try alice.put(camera, 1, 2, "last");
+    try bob.expectObjects("early late sound last");
+    var buf: [256]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), (try bob.stream(9, &buf)).data.len);
+}
+
+test "a subscribe-only token takes tracks and still cannot publish" {
+    try open();
+    defer room.shutdown();
+    var alice = try Peer.join("alice");
+    defer alice.close();
+    _ = try alice.publish("camera");
+    var token: [256]u8 = undefined;
+    var scratch: [512]u8 = undefined;
+    const resp = room.call(&scratch, .POST, "/v1/token", &api, "{\"room\":\"demo\",\"identity\":\"eve\",\"publish\":false}");
+    var eve = try Peer.connect("eve");
+    defer eve.close();
+    try eve.setup(room.jsonString(resp.body, "token", &token) orelse return error.TestUnexpectedResult);
+    _ = try askNamespace(&eve, message.subscribe_tracks_type, &.{ "demo", "alice" });
+    try eve.drain();
+    _ = try expectPublished(&eve, 0, "alice", "camera");
+    try eve.expectError(try eve.publishAs("camera", 7), 0, message.err_unauthorized);
+    try eve.expectError(try askNamespace(&eve, message.publish_namespace_type, &.{"demo"}), 0, message.err_unauthorized);
+}
+
+/// Publish sixteen tracks, `t0` to `t15`, and return their aliases.
+fn sixteen(peer: *Peer) ![16]u64 {
+    var aliases: [16]u64 = undefined;
+    for (&aliases, 0..) |*alias, i| {
+        var name: [8]u8 = undefined;
+        alias.* = try peer.publish(try std.fmt.bufPrint(&name, "t{d}", .{i}));
+    }
+    return aliases;
+}
+
+test "a track past the subscription cap is skipped and the others keep flowing" {
+    try open();
+    defer room.shutdown();
+    var alice = try Peer.join("alice");
+    defer alice.close();
+    var carol = try Peer.join("carol");
+    defer carol.close();
+    var bob = try Peer.join("bob");
+    defer bob.close();
+    const aliases = try sixteen(&alice);
+    const extra = try carol.publish("extra");
+
+    const watch = try askNamespace(&bob, message.subscribe_tracks_type, &.{ "demo", "alice" });
+    const wider = try askNamespace(&bob, message.subscribe_tracks_type, &.{ "demo", "carol" });
+    try bob.drain();
+    _ = try bob.expectOk(watch, 0);
+    for (0..16) |i| {
+        var name: [8]u8 = undefined;
+        _ = try expectPublished(&bob, i, "alice", try std.fmt.bufPrint(&name, "t{d}", .{i}));
+    }
+    var buf: [1024]u8 = undefined;
+    const skipped = try bob.answer(wider, 1, &buf);
+    try testing.expectEqual(message.publish_skipped_type, skipped.type_id);
+    try testing.expectEqualStrings("extra", (try message.readPublishSkipped(skipped.body)).track);
+    try carol.put(extra, 1, 0, "unheard");
+    try alice.put(aliases[0], 1, 0, "first");
+    try alice.put(aliases[15], 1, 0, "sixteenth");
+    try bob.expectObjects("first sixteenth");
+}
+
+test "the seventeenth subscribe is refused and the first sixteen keep flowing" {
+    try open();
+    defer room.shutdown();
+    var alice = try Peer.join("alice");
+    defer alice.close();
+    var carol = try Peer.join("carol");
+    defer carol.close();
+    var bob = try Peer.join("bob");
+    defer bob.close();
+    const aliases = try sixteen(&alice);
+    _ = try carol.publish("extra");
+    var last: u64 = 0;
+    for (0..16) |i| {
+        var name: [8]u8 = undefined;
+        last = try bob.subscribe("alice", try std.fmt.bufPrint(&name, "t{d}", .{i}));
+    }
+    try bob.expectError(try bob.subscribe("carol", "extra"), 0, message.err_excessive_load);
+    for (aliases) |alias| {
+        try alice.put(alias, 1, 0, "x");
+        try bob.drain();
+    }
+    try bob.expectObjects("x x x x x x x x x x x x x x x x");
+    try stopSending(&bob, last);
+    var buf: [256]u8 = undefined;
+    const freed = try bob.subscribe("carol", "extra");
+    try testing.expectEqual(message.subscribe_ok_type, (try bob.answer(freed, 0, &buf)).type_id);
+}
+
+test "a subscriber is told when its track ends" {
+    try open();
+    defer room.shutdown();
+    var alice = try Peer.join("alice");
+    defer alice.close();
+    var bob = try Peer.join("bob");
+    defer bob.close();
+    _ = try alice.publish("camera");
+    const sub = try bob.subscribe("alice", "camera");
+    bind.onClose(alice.conn);
+    try bob.drain();
+    var buf: [256]u8 = undefined;
+    const msg = try bob.answer(sub, 1, &buf);
+    try testing.expectEqual(message.publish_done_type, msg.type_id);
+    try testing.expect((try bob.stream(sub, &buf)).fin);
+}

@@ -21,7 +21,7 @@ pub const Error = error{
     Alias,
     Payload,
     NoSpace,
-} || wire.Error;
+} || message.Error;
 
 const Notice = struct {
     track: u16 = 0,

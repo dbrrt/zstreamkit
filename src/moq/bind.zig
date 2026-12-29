@@ -2,6 +2,7 @@ const std = @import("std");
 const bolt = @import("bolt");
 const message = @import("message.zig");
 const object = @import("object.zig");
+const wire_codec = @import("wire.zig");
 const relay = @import("../relay.zig");
 
 pub const Subscribed = struct {
@@ -43,7 +44,12 @@ pub const Hooks = struct {
     unsubscribe: *const fn (session: u32, publisher: []const u8, track: []const u8) anyerror!void,
     /// The QUIC connection is about to be wiped. `session` already joined.
     depart: *const fn (session: u32) void,
+    grants: *const fn (session: u32) anyerror!Grants,
+    /// Call `syncTracks` for the room of `session`.
+    tracks: *const fn (session: u32) void,
 };
+
+pub const Grants = struct { publish: bool, subscribe: bool, identity: []const u8 };
 
 const BoundPub = struct {
     used: bool = false,
@@ -70,8 +76,58 @@ const BoundFetch = struct {
     data_stream: u64 = 0,
 };
 
+/// An encoded namespace. Two equal namespaces have equal bytes.
+const Space = struct {
+    len: u16 = 0,
+    bytes: [space_cap]u8 = undefined,
+
+    fn of(fields: []const []const u8) ?Space {
+        var space: Space = .{};
+        space.len = @intCast(wire_codec.writeNamespace(&space.bytes, fields) catch return null);
+        return space;
+    }
+
+    fn slice(self: *const Space) []const u8 {
+        return self.bytes[0..self.len];
+    }
+
+    fn read(self: *const Space) wire_codec.Namespace {
+        var pos: usize = 0;
+        return wire_codec.readNamespace(self.slice(), &pos) catch .{};
+    }
+
+    /// The fields of `name` after this prefix. Null when it is not a prefix.
+    fn suffix(self: *const Space, name: *const wire_codec.Namespace) ?[]const []const u8 {
+        const prefix = self.read();
+        if (prefix.len > name.len) return null;
+        for (prefix.fields[0..prefix.len], name.fields[0..prefix.len]) |a, b| {
+            if (!std.mem.eql(u8, a, b)) return null;
+        }
+        return name.fields[prefix.len..name.len];
+    }
+};
+
+/// PUBLISH_NAMESPACE from one session.
+const Offer = struct {
+    used: bool = false,
+    stream: u64 = 0,
+    name: Space = .{},
+};
+
+/// SUBSCRIBE_NAMESPACE, or SUBSCRIBE_TRACKS when `tracks` is set.
+const Watch = struct {
+    used: bool = false,
+    stream: u64 = 0,
+    tracks: bool = false,
+    prefix: Space = .{},
+    /// Relay aliases only grow. Tracks below this one were already published or skipped.
+    next: u64 = 0,
+};
+
+const space_cap = 256;
 const max_links = 128;
-const max_streams = 32;
+/// A session with every subscription and publication open still has room for objects.
+const max_streams = 48;
 const done_streams = 64;
 const no_stream = std.math.maxInt(u64);
 const stream_cap = relay.max_payload + 128;
@@ -107,6 +163,10 @@ const Outbox = struct {
 
 /// Objects waiting on one connection. The head is the object in flight.
 const out_queue: u8 = 16;
+/// Control messages may use these boxes after objects have filled `out_queue`.
+const out_boxes: u8 = out_queue + 4;
+/// SUBSCRIBE and relay PUBLISH share this cap.
+const max_subs = 16;
 
 const Link = struct {
     used: bool = false,
@@ -118,14 +178,22 @@ const Link = struct {
     /// Bytes already sent on the server control stream, so GOAWAY continues it.
     control_off: u64 = 0,
     next_uni: u64 = 7,
+    next_bidi: u64 = 1,
+    next_request: u64 = 1,
+    room: [relay.name_max]u8 = [_]u8{0} ** relay.name_max,
+    room_len: u8 = 0,
+    offers: [8]Offer = [_]Offer{.{}} ** 8,
+    watches: [4]Watch = [_]Watch{.{}} ** 4,
+    /// SUBSCRIBE_TRACKS has tracks left that did not fit in the queue.
+    behind: bool = false,
     streams: [max_streams]Stream = [_]Stream{.{}} ** max_streams,
     /// Streams that ended, newest overwriting oldest, so a retransmit does not open one again.
     done: [done_streams]u64 = [_]u64{no_stream} ** done_streams,
     done_at: u8 = 0,
     pubs: [16]BoundPub = [_]BoundPub{.{}} ** 16,
-    subs: [16]BoundSub = [_]BoundSub{.{}} ** 16,
+    subs: [max_subs]BoundSub = [_]BoundSub{.{}} ** max_subs,
     fetches: [4]BoundFetch = [_]BoundFetch{.{}} ** 4,
-    outq: [out_queue]Outbox = [_]Outbox{.{}} ** out_queue,
+    outq: [out_boxes]Outbox = [_]Outbox{.{}} ** out_boxes,
     out_head: u8 = 0,
     out_tail: u8 = 0,
     out_count: u8 = 0,
@@ -133,7 +201,8 @@ const Link = struct {
 
 var hooks: ?Hooks = null;
 var draining: bool = false;
-var links: [max_links]Link = [_]Link{.{}} ** max_links;
+/// Mapped by `reset`. A page is only touched once a connection uses its link.
+var links: []Link = &.{};
 var by_session: [relay.max_sessions]?*bolt.quic.QuicConn = .{null} ** relay.max_sessions;
 
 pub fn install(next: Hooks) void {
@@ -151,8 +220,15 @@ pub fn datagrams() u64 {
     return sent_datagrams;
 }
 
-pub fn reset() void {
-    for (&links) |*link| link.* = .{};
+pub fn reset() !void {
+    if (links.len == 0) {
+        // The raw call skips the debug fill, which would touch every page. Fresh pages are zero.
+        const size = max_links * @sizeOf(Link);
+        const mem = std.heap.page_allocator.rawAlloc(size, .of(Link), @returnAddress()) orelse return error.OutOfMemory;
+        const table: [*]Link = @ptrCast(@alignCast(mem));
+        links = table[0..max_links];
+    }
+    for (links) |*link| link.used = false;
     for (&by_session) |*slot| slot.* = null;
     dropped_objects = 0;
     sent_datagrams = 0;
@@ -162,10 +238,11 @@ pub fn reset() void {
 /// Drop a departed participant so later objects are not queued on their connection.
 pub fn forget(session: u32) void {
     if (session < by_session.len) by_session[session] = null;
-    for (&links) |*link| {
+    for (links) |*link| {
         if (!link.used or !link.joined or link.session != session) continue;
         link.joined = false;
         clearOut(link);
+        withdrawAll(link);
     }
 }
 
@@ -175,7 +252,7 @@ pub fn goaway() void {
     draining = true;
     var msg: [32]u8 = undefined;
     const n = message.writeGoaway(&msg, "", 0) catch return;
-    for (&links) |*link| {
+    for (links) |*link| {
         if (!link.used or !link.joined) continue;
         const conn = link.conn orelse continue;
         var frame: [64]u8 = undefined;
@@ -189,6 +266,7 @@ pub fn onClose(conn: *bolt.quic.QuicConn) void {
     const link = linkByConn(conn) orelse return;
     const session = link.session;
     const joined = link.joined;
+    withdrawAll(link);
     link.used = false;
     link.joined = false;
     link.conn = null;
@@ -212,6 +290,7 @@ pub fn onPacket(conn: *bolt.quic.QuicConn, payload: []const u8, out: []u8) usize
     };
     var visit = Visit{ .link = link, .api = api, .out = out, .wrote = &wrote };
     walk(&visit, payload);
+    if (link.behind and link.joined and link.out_count < out_queue / 2) api.tracks(link.session);
     flushAll();
     return wrote;
 }
@@ -295,7 +374,7 @@ fn pull(visit: anytype, stream: *Stream) void {
         pullObject(visit, stream);
         return;
     }
-    if (id % 4 == 2 or id % 4 == 0) pullControl(visit, stream);
+    if (id % 4 != 3) pullControl(visit, stream);
 }
 
 fn pullControl(visit: anytype, stream: *Stream) void {
@@ -323,6 +402,12 @@ fn handle(visit: anytype, stream_id: u64, msg: message.Message) void {
         message.request_update_type => handleUpdate(visit, stream_id, msg.body),
         message.track_status_type => handleStatus(visit, stream_id, msg.body),
         message.fetch_type => handleFetch(visit, stream_id, msg.body),
+        message.publish_namespace_type => handleOffer(visit, stream_id, msg.body),
+        message.namespace_done_type => withdraw(visit.link, stream_id, true),
+        message.subscribe_namespace_type => handleWatch(visit, stream_id, msg.body, false),
+        message.subscribe_tracks_type => handleWatch(visit, stream_id, msg.body, true),
+        // The subscriber refused a track the relay published to it.
+        message.request_error_type => if (stream_id % 4 == 1) cancelStream(visit, stream_id),
         else => {
             if (stream_id % 4 == 0) replyError(visit, stream_id, message.err_not_supported, "unknown");
         },
@@ -337,6 +422,9 @@ fn handleSetup(visit: anytype, body: []const u8) void {
     const session = visit.api.admit(parsed.token, parsed.room) catch return;
     visit.link.joined = true;
     visit.link.session = session;
+    const room_len = @min(parsed.room.len, visit.link.room.len);
+    @memcpy(visit.link.room[0..room_len], parsed.room[0..room_len]);
+    visit.link.room_len = @intCast(room_len);
     if (session < by_session.len) by_session[session] = visit.link.conn;
     if (visit.link.setup_sent) return;
     var setup_buf: [256]u8 = undefined;
@@ -349,13 +437,14 @@ fn handleSetup(visit: anytype, body: []const u8) void {
 
 fn handleSubscribe(visit: anytype, stream_id: u64, body: []const u8) void {
     if (!visit.link.joined) return replyError(visit, stream_id, message.err_unauthorized, "setup");
-    const view = message.readSubscribe(body) catch return closeRequest(visit, stream_id, message.err_malformed_track, "subscribe");
+    const view = message.readSubscribe(body) catch |err| return closeRequest(visit, stream_id, readCode(err), "subscribe");
     if (view.field_count < 2) return closeRequest(visit, stream_id, message.err_malformed_track, "subscribe");
     var publisher: [relay.name_max]u8 = undefined;
     var track: [relay.name_max]u8 = undefined;
     if (view.fields[1].len > publisher.len or view.track.len > track.len) return closeRequest(visit, stream_id, message.err_malformed_track, "subscribe");
     @memcpy(publisher[0..view.fields[1].len], view.fields[1]);
     @memcpy(track[0..view.track.len], view.track);
+    if (!subRoom(visit.link, stream_id)) return closeRequest(visit, stream_id, message.err_excessive_load, "subscriptions");
     var wire: [relay.slot_size]u8 = undefined;
     const sub = visit.api.subscribe(
         visit.link.session,
@@ -386,6 +475,201 @@ fn handlePublish(visit: anytype, stream_id: u64, body: []const u8) void {
     var ok_buf: [16]u8 = undefined;
     const n = message.writeRequestOk(&ok_buf) catch return;
     reply(visit, stream_id, ok_buf[0..n], false);
+}
+
+fn sameRoom(a: *const Link, b: *const Link) bool {
+    return a.used and a.joined and std.mem.eql(u8, a.room[0..a.room_len], b.room[0..b.room_len]);
+}
+
+/// PUBLISH_NAMESPACE. The namespace starts with the room, then the publisher when it names one.
+fn handleOffer(visit: anytype, stream_id: u64, body: []const u8) void {
+    const link = visit.link;
+    if (!link.joined) return closeRequest(visit, stream_id, message.err_unauthorized, "setup");
+    const view = message.readNamespaceRequest(body) catch |err| return closeRequest(visit, stream_id, readCode(err), "namespace");
+    const who = visit.api.grants(link.session) catch return closeRequest(visit, stream_id, message.err_unauthorized, "namespace");
+    const fields = view.prefix.fields[0..view.prefix.len];
+    const own = fields.len > 0 and std.mem.eql(u8, fields[0], link.room[0..link.room_len]) and (fields.len == 1 or std.mem.eql(u8, fields[1], who.identity));
+    if (!who.publish or !own) return closeRequest(visit, stream_id, message.err_unauthorized, "namespace");
+    const name = Space.of(fields) orelse return closeRequest(visit, stream_id, message.err_namespace_too_large, "namespace");
+    var free: ?*Offer = null;
+    for (&link.offers) |*offer| {
+        if (!offer.used) {
+            if (free == null) free = offer;
+        } else if (offer.stream == stream_id or std.mem.eql(u8, offer.name.slice(), name.slice())) {
+            return closeRequest(visit, stream_id, message.err_not_supported, "duplicate");
+        }
+    }
+    const slot = free orelse return closeRequest(visit, stream_id, message.err_excessive_load, "namespaces");
+    const fresh = !offered(link, &name);
+    slot.* = .{ .used = true, .stream = stream_id, .name = name };
+    var ok_buf: [16]u8 = undefined;
+    const n = message.writeRequestOk(&ok_buf) catch return;
+    reply(visit, stream_id, ok_buf[0..n], false);
+    if (fresh) tellNamespace(link, &name, false);
+}
+
+/// Whether some session of the room offers this namespace.
+fn offered(link: *const Link, name: *const Space) bool {
+    for (links) |*peer| {
+        if (!sameRoom(peer, link)) continue;
+        for (&peer.offers) |*offer| {
+            if (offer.used and std.mem.eql(u8, offer.name.slice(), name.slice())) return true;
+        }
+    }
+    return false;
+}
+
+/// NAMESPACE or NAMESPACE_DONE on every SUBSCRIBE_NAMESPACE stream of the room that covers `name`.
+fn tellNamespace(link: *const Link, name: *const Space, done: bool) void {
+    const parsed = name.read();
+    for (links) |*peer| {
+        if (!sameRoom(peer, link)) continue;
+        for (&peer.watches) |*watch| {
+            if (watch.used and !watch.tracks) sayNamespace(peer, watch, &parsed, done);
+        }
+    }
+}
+
+fn sayNamespace(link: *Link, watch: *const Watch, name: *const wire_codec.Namespace, done: bool) void {
+    const suffix = watch.prefix.suffix(name) orelse return;
+    var buf: [space_cap + 16]u8 = undefined;
+    const n = message.writeNamespaceNotice(&buf, done, suffix) catch return;
+    _ = say(link, watch.stream, buf[0..n], false);
+}
+
+/// The publisher is done with the namespace it offered on `stream_id`.
+fn withdraw(link: *Link, stream_id: u64, finish: bool) void {
+    for (&link.offers) |*offer| {
+        if (!offer.used or offer.stream != stream_id) continue;
+        offer.used = false;
+        const name = offer.name;
+        if (!offered(link, &name)) tellNamespace(link, &name, true);
+        if (!finish) return;
+        _ = say(link, stream_id, "", true);
+        endStream(link, stream_id);
+        return;
+    }
+}
+
+/// The session is gone. Its namespaces go too, and it is told nothing more.
+fn withdrawAll(link: *Link) void {
+    for (&link.watches) |*watch| watch.used = false;
+    link.behind = false;
+    for (&link.offers) |*offer| {
+        if (!offer.used) continue;
+        offer.used = false;
+        if (!offered(link, &offer.name)) tellNamespace(link, &offer.name, true);
+    }
+}
+
+/// SUBSCRIBE_NAMESPACE or SUBSCRIBE_TRACKS. An empty prefix means the whole room.
+fn handleWatch(visit: anytype, stream_id: u64, body: []const u8, tracks: bool) void {
+    const link = visit.link;
+    if (!link.joined) return closeRequest(visit, stream_id, message.err_unauthorized, "setup");
+    const view = message.readNamespaceRequest(body) catch |err| return closeRequest(visit, stream_id, readCode(err), "namespace");
+    const who = visit.api.grants(link.session) catch return closeRequest(visit, stream_id, message.err_unauthorized, "namespace");
+    const fields = view.prefix.fields[0..view.prefix.len];
+    const inside = fields.len == 0 or std.mem.eql(u8, fields[0], link.room[0..link.room_len]);
+    if (!who.subscribe or !inside) return closeRequest(visit, stream_id, message.err_unauthorized, "namespace");
+    const prefix = Space.of(fields) orelse return closeRequest(visit, stream_id, message.err_namespace_too_large, "namespace");
+    const watch = for (&link.watches) |*slot| {
+        if (!slot.used) break slot;
+    } else return closeRequest(visit, stream_id, message.err_excessive_load, "namespaces");
+    watch.* = .{ .used = true, .stream = stream_id, .tracks = tracks, .prefix = prefix };
+    var ok_buf: [16]u8 = undefined;
+    const n = message.writeRequestOk(&ok_buf) catch return;
+    reply(visit, stream_id, ok_buf[0..n], false);
+    if (tracks) return visit.api.tracks(link.session);
+    for (links, 0..) |*peer, p| {
+        if (!sameRoom(peer, link)) continue;
+        next: for (&peer.offers, 0..) |*offer, o| {
+            if (!offer.used) continue;
+            for (links[0 .. p + 1], 0..) |*prior, q| {
+                if (!sameRoom(prior, link)) continue;
+                for (prior.offers[0..if (q == p) o else prior.offers.len]) |*same| {
+                    if (same.used and std.mem.eql(u8, same.name.slice(), offer.name.slice())) continue :next;
+                }
+            }
+            const parsed = offer.name.read();
+            sayNamespace(link, watch, &parsed, false);
+        }
+    }
+}
+
+/// The tracks of a room changed. End the subscriptions of tracks that are gone, and publish new
+/// ones to the SUBSCRIBE_TRACKS subscribers. The caller holds the lock of `tracks`.
+pub fn syncTracks(tracks: *relay.Relay, room_name: []const u8) void {
+    for (links) |*link| {
+        if (!link.used or !link.joined or !std.mem.eql(u8, link.room[0..link.room_len], room_name)) continue;
+        for (&link.subs) |*sub| {
+            if (!sub.used or tracks.findTrack(room_name, sub.publisher[0..sub.publisher_len], sub.name[0..sub.len]) != null) continue;
+            sub.used = false;
+            var buf: [64]u8 = undefined;
+            const n = message.writePublishDone(&buf, message.done_track_ended, message.streams_unknown, "") catch continue;
+            _ = say(link, sub.stream, buf[0..n], true);
+            endStream(link, sub.stream);
+        }
+        link.behind = false;
+        for (&link.watches) |*watch| {
+            if (watch.used and watch.tracks) publishNew(link, watch, tracks, room_name);
+        }
+    }
+}
+
+fn publishNew(link: *Link, watch: *Watch, tracks: *relay.Relay, room_name: []const u8) void {
+    while (true) {
+        var found: ?u16 = null;
+        for (&tracks.tracks, 0..) |*track, i| {
+            if (!track.used or track.alias < watch.next or !std.mem.eql(u8, track.room[0..track.room_len], room_name)) continue;
+            if (found == null or track.alias < tracks.tracks[found.?].alias) found = @intCast(i);
+        }
+        const idx = found orelse return;
+        const track = &tracks.tracks[idx];
+        const publisher = track.publisher[0..track.publisher_len];
+        const name = track.name[0..track.name_len];
+        var full: wire_codec.Namespace = .{ .len = 2 };
+        full.fields[0] = room_name;
+        full.fields[1] = publisher;
+        const suffix = watch.prefix.suffix(&full);
+        const known = std.mem.indexOfScalar(u32, track.subs[0..track.sub_count], link.session) != null;
+        if (suffix == null or known or track.owner == link.session) {
+            watch.next = track.alias + 1;
+            continue;
+        }
+        // One box for PUBLISH and one for the latest object.
+        if (link.out_count + 2 > out_queue) {
+            link.behind = true;
+            return;
+        }
+        watch.next = track.alias + 1;
+        const id = link.next_bidi;
+        var buf: [512]u8 = undefined;
+        if (!subRoom(link, id) or !publishTo(link, tracks, idx, id, &buf)) {
+            const n = message.writePublishSkipped(&buf, suffix.?, name) catch continue;
+            _ = say(link, watch.stream, buf[0..n], false);
+        }
+    }
+}
+
+/// PUBLISH one track on a new relay stream, then its latest object. False leaves the subscriber as it was.
+fn publishTo(link: *Link, tracks: *relay.Relay, idx: u16, id: u64, buf: []u8) bool {
+    const track = &tracks.tracks[idx];
+    const publisher = track.publisher[0..track.publisher_len];
+    const name = track.name[0..track.name_len];
+    const n = message.writePublishWith(buf, link.next_request, &.{ link.room[0..link.room_len], publisher }, name, track.alias, .{
+        .largest = tracks.largest(idx),
+    }) catch return false;
+    _ = tracks.subscribe(link.session, publisher, name, .latest) catch return false;
+    if (!say(link, id, buf[0..n], false)) {
+        tracks.unsubscribe(link.session, publisher, name) catch {};
+        return false;
+    }
+    link.next_bidi += 4;
+    link.next_request += 2;
+    rememberSub(link, id, link.next_request - 2, publisher, name, .latest);
+    var wire: [relay.slot_size]u8 = undefined;
+    if (tracks.copyLatest(idx, &wire)) |bytes| _ = enqueue(link, bytes);
+    return true;
 }
 
 fn handlePublishDone(visit: anytype, stream_id: u64, body: []const u8) void {
@@ -455,7 +739,7 @@ fn sendObject(visit: anytype, subs: []const u32, wire: []const u8) void {
 }
 
 fn enqueue(link: *Link, wire: []const u8) ?*Outbox {
-    if (link.out_count == out_queue) {
+    if (link.out_count >= out_queue) {
         dropped_objects += 1;
         return null;
     }
@@ -469,14 +753,14 @@ fn enqueue(link: *Link, wire: []const u8) ?*Outbox {
     slot.len = @intCast(wire.len);
     @memcpy(slot.bytes[0..wire.len], wire);
     link.next_uni += 4;
-    link.out_tail = (link.out_tail + 1) % out_queue;
+    link.out_tail = (link.out_tail + 1) % out_boxes;
     link.out_count += 1;
     return slot;
 }
 
 fn enqueueDatagram(link: *Link, dgram: []const u8) ?*Outbox {
     if (dgram.len > 1000) return null;
-    if (link.out_count == out_queue) {
+    if (link.out_count >= out_queue) {
         dropped_objects += 1;
         return null;
     }
@@ -488,7 +772,7 @@ fn enqueueDatagram(link: *Link, dgram: []const u8) ?*Outbox {
     slot.len = @intCast(dgram.len);
     @memcpy(slot.bytes[0..dgram.len], dgram);
     sent_datagrams += 1;
-    link.out_tail = (link.out_tail + 1) % out_queue;
+    link.out_tail = (link.out_tail + 1) % out_boxes;
     link.out_count += 1;
     return slot;
 }
@@ -526,7 +810,7 @@ fn writeDatagramFrame(dst: []u8, dgram: []const u8) ?usize {
 fn popOut(link: *Link) void {
     if (link.out_count == 0) return;
     link.outq[link.out_head].used = false;
-    link.out_head = (link.out_head + 1) % out_queue;
+    link.out_head = (link.out_head + 1) % out_boxes;
     link.out_count -= 1;
 }
 
@@ -550,7 +834,7 @@ fn emitChunk(visit: anytype, box: *Outbox) u32 {
 }
 
 fn flushAll() void {
-    for (&links) |*link| flushOut(link);
+    for (links) |*link| flushOut(link);
 }
 
 fn flushOut(link: *Link) void {
@@ -596,6 +880,10 @@ fn emit(visit: anytype, id: u64, offset: u64, data: []const u8, fin: bool) bool 
 fn cancelStream(visit: anytype, stream_id: u64) void {
     if (!visit.link.joined) return;
     defer endStream(visit.link, stream_id);
+    for (&visit.link.watches) |*watch| {
+        if (watch.used and watch.stream == stream_id) watch.used = false;
+    }
+    withdraw(visit.link, stream_id, false);
     if (subAt(visit.link, stream_id)) |sub| {
         var publisher: [relay.name_max]u8 = undefined;
         var track: [relay.name_max]u8 = undefined;
@@ -646,13 +934,14 @@ fn rememberSub(link: *Link, stream: u64, request_id: u64, publisher: []const u8,
 
 fn handleUpdate(visit: anytype, stream_id: u64, body: []const u8) void {
     if (!visit.link.joined) return replyError(visit, stream_id, message.err_unauthorized, "setup");
-    const update = message.readRequestUpdate(body) catch return replyError(visit, stream_id, message.err_malformed_track, "update");
+    const update = message.readRequestUpdate(body) catch |err| return replyError(visit, stream_id, readCode(err), "update");
     const sub = subAtMut(visit.link, stream_id) orelse return replyError(visit, stream_id, message.err_does_not_exist, "update");
     if (update.params.paused) |paused| {
         visit.api.pause(visit.link.session, paused) catch return replyError(visit, stream_id, message.err_internal, "pause");
         sub.paused = paused;
     }
-    if (update.params.filter_set and update.params.filter == .current_group and sub.filter != .current_group) {
+    const location = update.params.location orelse .none;
+    if (location == .relative and location.relative == 1 and sub.filter != .current_group) {
         var wire: [relay.slot_size]u8 = undefined;
         const again = visit.api.subscribe(
             visit.link.session,
@@ -686,7 +975,7 @@ fn handleStatus(visit: anytype, stream_id: u64, body: []const u8) void {
 
 fn handleFetch(visit: anytype, stream_id: u64, body: []const u8) void {
     if (!visit.link.joined) return replyError(visit, stream_id, message.err_unauthorized, "setup");
-    const view = message.readFetch(body) catch return closeRequest(visit, stream_id, message.err_malformed_track, "fetch");
+    const view = message.readFetch(body) catch |err| return closeRequest(visit, stream_id, readCode(err), "fetch");
     if (view.field_count < 2) return closeRequest(visit, stream_id, message.err_malformed_track, "fetch");
     const header_n = message.writeFetchHeader(&fetch_wire, view.request_id) catch return;
     const got = visit.api.fetch(visit.link.session, view.fields[1], view.track, view.range, fetch_wire[header_n..]) catch |err| {
@@ -695,7 +984,7 @@ fn handleFetch(visit: anytype, stream_id: u64, body: []const u8) void {
     };
     if (got.len == 0) return replyError(visit, stream_id, message.err_invalid_range, "fetch");
     const wire = fetch_wire[0 .. header_n + got.len];
-    if (boxesFor(wire.len) > out_queue - visit.link.out_count) return replyError(visit, stream_id, message.err_unavailable, "fetch");
+    if (boxesFor(wire.len) + visit.link.out_count > out_queue) return replyError(visit, stream_id, message.err_unavailable, "fetch");
     var ok_buf: [64]u8 = undefined;
     const ok_n = message.writeRequestOkLargest(&ok_buf, got.largest) catch return;
     reply(visit, stream_id, ok_buf[0..ok_n], false);
@@ -779,6 +1068,13 @@ fn rememberPub(link: *Link, stream: u64, name: []const u8) void {
     }
 }
 
+fn subRoom(link: *const Link, stream: u64) bool {
+    for (link.subs) |slot| {
+        if (!slot.used or slot.stream == stream) return true;
+    }
+    return false;
+}
+
 fn pubRoom(link: *const Link, stream: u64) bool {
     for (link.pubs) |slot| {
         if (!slot.used or slot.stream == stream) return true;
@@ -800,7 +1096,7 @@ fn clearPub(link: *Link, stream: u64) void {
 }
 
 fn linkByConn(conn: *bolt.quic.QuicConn) ?*Link {
-    for (&links) |*link| {
+    for (links) |*link| {
         if (!link.used) continue;
         if (link.conn == conn or std.mem.eql(u8, &link.cid, &conn.local_cid)) return link;
     }
@@ -808,13 +1104,13 @@ fn linkByConn(conn: *bolt.quic.QuicConn) ?*Link {
 }
 
 fn linkFor(conn: *bolt.quic.QuicConn) *Link {
-    for (&links) |*link| {
+    for (links) |*link| {
         if (link.used and std.mem.eql(u8, &link.cid, &conn.local_cid)) {
             link.conn = conn;
             return link;
         }
     }
-    for (&links) |*link| {
+    for (links) |*link| {
         if (link.used) continue;
         link.* = .{};
         link.used = true;
@@ -867,7 +1163,43 @@ fn closeRequest(visit: anytype, stream_id: u64, code: u64, reason: []const u8) v
 
 fn reply(visit: anytype, stream_id: u64, data: []const u8, fin: bool) void {
     const stream = streamFor(visit.link, stream_id) orelse return;
-    if (emit(visit, stream_id, stream.sent, data, fin)) stream.sent += data.len;
+    if (emit(visit, stream_id, stream.sent, data, fin)) {
+        stream.sent += data.len;
+    } else _ = say(visit.link, stream_id, data, fin);
+}
+
+/// Queue control bytes on any connection, after what waits there. The next flush sends them.
+fn say(link: *Link, stream_id: u64, data: []const u8, fin: bool) bool {
+    const stream = streamFor(link, stream_id) orelse return false;
+    if (link.out_count > 0) {
+        const tail = &link.outq[(link.out_tail + out_boxes - 1) % out_boxes];
+        const joins = !tail.datagram and !tail.fin and tail.id == stream_id and tail.base + tail.len == stream.sent;
+        if (joins and tail.len + data.len <= tail.bytes.len) {
+            @memcpy(tail.bytes[tail.len..][0..data.len], data);
+            tail.len += @intCast(data.len);
+            tail.fin = fin;
+            stream.sent += data.len;
+            return true;
+        }
+    }
+    if (link.out_count == out_boxes or data.len > relay.slot_size) return false;
+    const box = &link.outq[link.out_tail];
+    box.used = true;
+    box.datagram = false;
+    box.id = stream_id;
+    box.base = stream.sent;
+    box.fin = fin;
+    box.off = 0;
+    box.len = @intCast(data.len);
+    @memcpy(box.bytes[0..data.len], data);
+    link.out_tail = (link.out_tail + 1) % out_boxes;
+    link.out_count += 1;
+    stream.sent += data.len;
+    return true;
+}
+
+fn readCode(err: anyerror) u64 {
+    return if (err == error.Filter) message.err_invalid_filter else message.err_malformed_track;
 }
 
 fn requestCode(err: anyerror) u64 {

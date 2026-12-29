@@ -39,4 +39,5 @@ The command-line flags are `--rtc-port` and `--turn-port`. Each needs a UDP port
 | Tracks | 64 |
 | Sessions | 128 |
 | Subscribers per track | 16 |
+| Subscriptions per MoQ session | 16 |
 | Object payload | 16384 bytes |

@@ -25,6 +25,25 @@ The replies to `FETCH` and `REQUEST_UPDATE` carry the largest object. `FETCH` le
 
 `REQUEST_UPDATE` on the subscribe stream changes the filter or pauses delivery. `TRACK_STATUS` returns the largest object. `FETCH` returns the first object of the current group, then the objects still in the ring. An object the relay no longer holds is an Unknown range. An unknown request returns `REQUEST_ERROR`. After `GOAWAY`, a new SETUP is refused.
 
+A session holds at most 16 subscriptions. One more `SUBSCRIBE` is `REQUEST_ERROR` with `EXCESSIVE_LOAD`. When a track ends, its subscribers get `PUBLISH_DONE` and the subscription is free again.
+
+## Namespaces
+
+A track lives in the namespace `demo`, `alice`: the room, then the publisher.
+
+| Send | The relay answers |
+| --- | --- |
+| `PUBLISH_NAMESPACE` for the room, or for the room and your own identity | `REQUEST_OK`. The same namespace twice in one session is `REQUEST_ERROR` |
+| `NAMESPACE_DONE` on that stream, or `STOP_SENDING` | The namespace is withdrawn |
+| `SUBSCRIBE_NAMESPACE` with a prefix | `NAMESPACE` for each one offered now and later, `NAMESPACE_DONE` when the last publisher withdraws it |
+| `SUBSCRIBE_TRACKS` with a prefix | `PUBLISH` on a new stream for each track that is up now and later, then its objects |
+
+An empty prefix means the whole room. Another room is refused. `STOP_SENDING` on the request stream ends either subscription, and tracks already published to you stay.
+
+A track published to you counts as a subscription. Past the cap the relay sends `PUBLISH_SKIPPED` for the track and does not offer it again.
+
+## Leaving
+
 A dropped QUIC peer leaves the room. The catalog updates when that close is seen.
 
 ## Probe
