@@ -1,5 +1,5 @@
 {
-  "$schema": "https://mintlify.com/docs.json",
+  "$schema": "https://dbrrt.github.io/openmint/docs.json",
   "name": "zstreamkit",
   "description": "A MoQ room relay for live media.",
   "theme": "aspen",
