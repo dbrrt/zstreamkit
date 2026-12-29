@@ -4,6 +4,8 @@ const bolt = @import("bolt");
 const bind = @import("moq/bind.zig");
 const message = @import("moq/message.zig");
 const object = @import("moq/object.zig");
+const auth = @import("moq/token.zig");
+const codec = @import("moq/wire.zig");
 const relay = @import("relay.zig");
 const room = @import("room.zig");
 
@@ -23,6 +25,8 @@ const Peer = struct {
     next_uni: u64 = 6,
     next_request: u64 = 0,
     next_alias: u64,
+    /// The code of the CONNECTION_CLOSE that arrived.
+    closed: ?u64 = null,
 
     var next_cid: u8 = 1;
 
@@ -63,9 +67,12 @@ const Peer = struct {
 
     /// Hand one packet to the relay and keep what it answers.
     fn packet(self: *Peer, frames: []const u8) !void {
+        if (self.conn.discard) return;
         var out: [1200]u8 = undefined;
         const n = bind.onPacket(self.conn, frames, &out);
         try self.keep(out[0..n]);
+        // bolt frees the connection once the reply is out.
+        if (self.conn.discard) bind.onClose(self.conn);
     }
 
     /// Read everything the relay still has queued for this peer.
@@ -96,6 +103,7 @@ const Peer = struct {
             }
         }.see;
         bolt.quic.readStreams(frames, self, see);
+        if (bolt.quic.closesConnection(frames)) self.closed = try closeCode(frames);
     }
 
     /// Continue stream `id` where the last send on it stopped.
@@ -195,6 +203,16 @@ const Peer = struct {
         return self.request(body[0..n]);
     }
 
+    /// SUBSCRIBE to a track of Alice that carries a Token.
+    fn subscribeAs(self: *Peer, track: []const u8, token: auth.Token) !u64 {
+        var raw: [512]u8 = undefined;
+        var body: [1024]u8 = undefined;
+        const n = try message.writeSubscribeWith(&body, self.requestId(), &.{ "demo", "alice" }, track, .{
+            .token = raw[0..try auth.write(&raw, token)],
+        });
+        return self.request(body[0..n]);
+    }
+
     fn fetch(self: *Peer, publisher: []const u8, track: []const u8, range: message.FetchRange) !u64 {
         var body: [256]u8 = undefined;
         const n = try message.writeFetch(&body, self.requestId(), &.{ "demo", publisher }, track, range);
@@ -227,10 +245,24 @@ const Peer = struct {
     }
 };
 
+/// The close is the last frame the relay writes.
+fn closeCode(frames: []const u8) !u64 {
+    var at = std.mem.lastIndexOfScalar(u8, frames, 0x1d) orelse return error.TestUnexpectedResult;
+    at += 1;
+    const code = try bolt.quic.readVarint(frames, &at);
+    try testing.expectEqual(frames.len, at + 1);
+    return code;
+}
+
 fn mint(dst: []u8, identity: []const u8) ![]const u8 {
+    return mintAs(dst, identity, "");
+}
+
+/// `rest` is more JSON fields, with the comma in front.
+fn mintAs(dst: []u8, identity: []const u8, rest: []const u8) ![]const u8 {
     var scratch: [512]u8 = undefined;
     var body: [128]u8 = undefined;
-    const text = try std.fmt.bufPrint(&body, "{{\"room\":\"demo\",\"identity\":\"{s}\"}}", .{identity});
+    const text = try std.fmt.bufPrint(&body, "{{\"room\":\"demo\",\"identity\":\"{s}\"{s}}}", .{ identity, rest });
     const resp = room.call(&scratch, .POST, "/v1/token", &api, text);
     return room.jsonString(resp.body, "token", dst) orelse error.TestUnexpectedResult;
 }
@@ -623,4 +655,131 @@ test "a subscriber is told when its track ends" {
     const msg = try bob.answer(sub, 1, &buf);
     try testing.expectEqual(message.publish_done_type, msg.type_id);
     try testing.expect((try bob.stream(sub, &buf)).fin);
+}
+
+test "a joined peer reads GOAWAY, and one without SETUP does not" {
+    try open();
+    defer room.shutdown();
+    var alice = try Peer.join("alice");
+    defer alice.close();
+    var bob = try Peer.connect("bob");
+    defer bob.close();
+    try bob.packet(&.{0x01});
+
+    try testing.expectEqual(@as(usize, 2), bind.drain(.announce));
+    _ = bind.drain(.announce);
+    try alice.drain();
+    try bob.drain();
+    var buf: [256]u8 = undefined;
+    const bye = try alice.answer(3, 1, &buf);
+    try testing.expectEqual(message.goaway_type, bye.type_id);
+    try testing.expectError(error.Truncated, alice.answer(3, 2, &buf));
+    try testing.expectEqual(@as(usize, 0), (try bob.stream(3, &buf)).data.len);
+}
+
+test "after GOAWAY queued objects arrive, new requests are refused, and the connection closes" {
+    try open();
+    defer room.shutdown();
+    var alice = try Peer.join("alice");
+    defer alice.close();
+    var bob = try Peer.join("bob");
+    defer bob.close();
+    const camera = try alice.publish("camera");
+    _ = try bob.subscribe("alice", "camera");
+    try bob.drain();
+    try alice.put(camera, 1, 0, "last");
+
+    try testing.expectEqual(@as(usize, 2), bind.drain(.announce));
+    // Bob's object still waits, so only Alice may close.
+    try testing.expectEqual(@as(?u64, null), bob.closed);
+    const late = try bob.subscribe("alice", "camera");
+    try bob.expectError(late, 0, message.err_going_away);
+    const refused = try alice.publishAs("mic", 900);
+    try alice.expectError(refused, 0, message.err_going_away);
+    try testing.expect(bind.drain(.finish) > 0);
+    try bob.expectObjects("last");
+    try alice.drain();
+
+    try testing.expectEqual(@as(usize, 0), bind.drain(.finish));
+    try bob.keep(bob.conn.send_buf[0..bob.conn.send_len]);
+    try testing.expectEqual(@as(?u64, message.close_none), bob.closed);
+}
+
+test "start returns when it is stopped" {
+    const run = struct {
+        fn run(result: *anyerror!void) void {
+            result.* = room.start(.{ .address = "127.0.0.1", .port = 0, .api_key = "dev" });
+        }
+    }.run;
+    var result: anyerror!void = error.Unset;
+    const thread = try std.Thread.spawn(.{}, run, .{&result});
+    // The signal has its default action until `start` has installed the stop path.
+    while (true) {
+        var now: std.posix.Sigaction = undefined;
+        std.posix.sigaction(.INT, null, &now);
+        if (now.handler.handler != std.posix.SIG.DFL) break;
+        try std.Thread.yield();
+    }
+    try std.posix.raise(.INT);
+    thread.join();
+    room.shutdown();
+    try result;
+}
+
+test "an oversized control message closes the session, and so does a SETUP limit below the draft's" {
+    try open();
+    defer room.shutdown();
+    var alice = try Peer.join("alice");
+    defer alice.close();
+    _ = try alice.publish("camera");
+    var head: [16]u8 = undefined;
+    var n = try codec.writeVi(&head, message.subscribe_type);
+    n += try codec.writeVi(head[n..], message.default_max_control + 1);
+    _ = try alice.request(head[0..n]);
+    try testing.expectEqual(@as(?u64, message.close_field_length), alice.closed);
+
+    var bob = try Peer.connect("bob");
+    defer bob.close();
+    var token: [256]u8 = undefined;
+    var body: [512]u8 = undefined;
+    n = try message.writeSetup(&body, .{ .path = "/demo", .token = try mint(&token, "bob"), .max_control_message_size = 100_000 });
+    const at = std.mem.lastIndexOf(u8, body[0..n], body[n - 3 .. n]).?;
+    // The limit is the last option. Lower it in place.
+    @memcpy(body[at..n], &[_]u8{ 0xC0, 0x10, 0x00 });
+    try bob.send(2, body[0..n], false);
+    try testing.expectEqual(@as(?u64, message.close_protocol), bob.closed);
+    try testing.expectEqual(@as(usize, 0), (try bob.stream(3, &body)).data.len);
+}
+
+test "an aliased token grants what the raw token does, and an unknown alias is refused" {
+    try open();
+    defer room.shutdown();
+    var alice = try Peer.join("alice");
+    defer alice.close();
+    _ = try alice.publish("camera");
+
+    // Bob joins with a token that cannot subscribe.
+    var bob = try Peer.connect("bob");
+    defer bob.close();
+    var token: [256]u8 = undefined;
+    var body: [1024]u8 = undefined;
+    const publish_only = try mintAs(&token, "bob", ",\"subscribe\":false");
+    try bob.send(2, body[0..try message.writeSetup(&body, .{ .path = "/demo", .token = publish_only, .token_alias = 1 })], false);
+    var buf: [512]u8 = undefined;
+    const answer = try message.readSetup((try bob.answer(3, 0, &buf)).body, true);
+    try testing.expectEqual(@as(u64, auth.cache_size), answer.max_auth_cache);
+
+    try bob.expectError(try bob.subscribeAs("camera", .{ .use = 1 }), 0, message.err_unauthorized);
+    try bob.expectError(try bob.subscribeAs("camera", .{ .use = 2 }), 0, message.err_malformed_token);
+    var full: [256]u8 = undefined;
+    const both = try mint(&full, "bob");
+    // The request fails, but its alias stays.
+    try bob.expectError(try bob.subscribeAs("none", .{ .register = .{ .alias = 2, .value = both } }), 0, message.err_does_not_exist);
+    const sub = try bob.subscribeAs("camera", .{ .use = 2 });
+    try testing.expectEqual(message.subscribe_ok_type, (try bob.answer(sub, 0, &buf)).type_id);
+
+    var other: [256]u8 = undefined;
+    try bob.expectError(try bob.subscribeAs("camera", .{ .value = try mint(&other, "carol") }), 0, message.err_unauthorized);
+    _ = try bob.subscribeAs("camera", .{ .register = .{ .alias = 2, .value = both } });
+    try testing.expectEqual(@as(?u64, message.close_token_duplicate), bob.closed);
 }

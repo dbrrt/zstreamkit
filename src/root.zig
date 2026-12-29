@@ -15,6 +15,7 @@ pub const message = message_mod;
 pub const object = object_mod;
 pub const relay = relay_mod;
 pub const start = room_mod.start;
+pub const stop = @import("stop.zig").stop;
 pub const Config = room_mod.Config;
 
 test {
@@ -22,6 +23,7 @@ test {
     _ = message_mod;
     _ = object_mod;
     _ = @import("moq/param.zig");
+    _ = @import("moq/token.zig");
     _ = relay_mod;
     _ = room_mod;
     _ = @import("udp.zig");

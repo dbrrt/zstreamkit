@@ -1,6 +1,7 @@
 const std = @import("std");
 const wire = @import("wire.zig");
 const param = @import("param.zig");
+const auth = @import("token.zig");
 
 pub const Error = param.Error;
 pub const Params = param.Params;
@@ -33,7 +34,7 @@ pub const authority_option: u64 = 0x05;
 pub const max_filter_ranges_option: u64 = 0x06;
 pub const implementation_option: u64 = 0x07;
 pub const max_request_updates_option: u64 = 0x08;
-pub const max_control_message_size_option: u64 = 0x0A;
+pub const max_control_message_size_option: u64 = 0x09;
 
 /// What a new subscriber receives from objects already published.
 /// `latest` is the default. `current_group` is LOCATION_FILTER 0x01 with StartGroup 1.
@@ -42,6 +43,7 @@ pub const SubscribeFilter = enum { latest, current_group };
 pub const err_internal: u64 = 0x0;
 pub const err_unauthorized: u64 = 0x1;
 pub const err_not_supported: u64 = 0x3;
+pub const err_malformed_token: u64 = 0x4;
 pub const err_going_away: u64 = 0x6;
 pub const err_unavailable: u64 = 0xA;
 pub const err_does_not_exist: u64 = 0x10;
@@ -50,6 +52,15 @@ pub const err_malformed_track: u64 = 0x12;
 pub const err_excessive_load: u64 = 0x9;
 pub const err_namespace_too_large: u64 = 0x31;
 pub const err_invalid_filter: u64 = 0x36;
+
+/// Codes that close the session.
+pub const close_none: u64 = 0x0;
+pub const close_protocol: u64 = 0x3;
+pub const close_token_overflow: u64 = 0x13;
+pub const close_token_duplicate: u64 = 0x14;
+pub const close_token_malformed: u64 = 0x16;
+pub const close_role: u64 = 0x304;
+pub const close_field_length: u64 = 0x401;
 
 /// PUBLISH_DONE status when the publisher ended the track.
 pub const done_track_ended: u64 = 0x2;
@@ -96,8 +107,10 @@ pub const Setup = struct {
     max_filter_ranges: u64 = 0,
     max_auth_cache: u64 = 0,
     max_control_message_size: u64 = default_max_control,
-    /// Join token carried as an AUTHORIZATION TOKEN option, Alias Type USE_VALUE.
+    /// Join token carried as an AUTHORIZATION TOKEN option.
     token: []const u8 = "",
+    /// Register the token under this alias. Null sends it as USE_VALUE.
+    token_alias: ?u64 = null,
     /// A server SETUP must not carry PATH, AUTHORITY, or a token.
     server: bool = false,
 };
@@ -113,7 +126,10 @@ pub fn writeSetup(dst: []u8, setup: Setup) Error!usize {
     }
     if (!setup.server and setup.token.len != 0) {
         var raw: [768]u8 = undefined;
-        const tn = try writeToken(&raw, setup.token);
+        const tn = try auth.write(&raw, if (setup.token_alias) |alias|
+            .{ .register = .{ .alias = alias, .value = setup.token } }
+        else
+            .{ .value = setup.token });
         n += try wire.writeKvpBytes(body[n..], &prev, authorization_option, raw[0..tn]);
     }
     if (setup.max_auth_cache != 0) {
@@ -132,7 +148,10 @@ pub fn writeSetup(dst: []u8, setup: Setup) Error!usize {
         n += try wire.writeKvpInt(body[n..], &prev, max_request_updates_option, setup.max_request_updates);
     }
     if (setup.max_control_message_size != default_max_control) {
-        n += try wire.writeKvpInt(body[n..], &prev, max_control_message_size_option, setup.max_control_message_size);
+        // An odd option is a byte field, so the integer gets a length in front.
+        var raw: [9]u8 = undefined;
+        const rn = try wire.writeVi(&raw, setup.max_control_message_size);
+        n += try wire.writeKvpBytes(body[n..], &prev, max_control_message_size_option, raw[0..rn]);
     }
     return frame(dst, setup_type, body[0..n]);
 }
@@ -146,9 +165,12 @@ pub const SetupView = struct {
     max_auth_cache: u64 = 0,
     max_control_message_size: u64 = default_max_control,
     token: []const u8 = "",
+    /// The client registered `token` under this alias.
+    token_alias: ?u64 = null,
 };
 
-pub fn readSetup(body: []const u8, from_server: bool) Error!SetupView {
+/// `error.Role` is a token alias used before any could be registered.
+pub fn readSetup(body: []const u8, from_server: bool) (Error || error{Role})!SetupView {
     var view: SetupView = .{};
     var pos: usize = 0;
     var prev: u64 = 0;
@@ -163,7 +185,14 @@ pub fn readSetup(body: []const u8, from_server: bool) Error!SetupView {
             authorization_option => {
                 if (!kvp.odd) return error.Malformed;
                 if (from_server) return error.Malformed;
-                view.token = try readToken(kvp.bytes);
+                switch (try auth.read(kvp.bytes)) {
+                    .value => |value| view.token = value,
+                    .register => |entry| {
+                        view.token = entry.value;
+                        view.token_alias = entry.alias;
+                    },
+                    .delete, .use => return error.Role,
+                }
             },
             authority_option => {
                 if (!kvp.odd) return error.Malformed;
@@ -178,8 +207,10 @@ pub fn readSetup(body: []const u8, from_server: bool) Error!SetupView {
             max_filter_ranges_option => view.max_filter_ranges = kvp.int,
             max_request_updates_option => view.max_request_updates = kvp.int,
             max_control_message_size_option => {
-                if (kvp.int < default_max_control) return error.Malformed;
-                view.max_control_message_size = kvp.int;
+                var at: usize = 0;
+                const size = try wire.readVi(kvp.bytes, &at);
+                if (at != kvp.bytes.len or size < default_max_control) return error.Malformed;
+                view.max_control_message_size = size;
             },
             else => {},
         }
@@ -648,22 +679,6 @@ pub fn readGoaway(body: []const u8) Error!struct { uri: []const u8, timeout_ms: 
     const timeout_ms = try wire.readVi(body, &pos);
     if (pos != body.len) return error.Malformed;
     return .{ .uri = uri, .timeout_ms = timeout_ms };
-}
-
-fn writeToken(dst: []u8, value: []const u8) Error!usize {
-    var n = try wire.writeVi(dst, 0x03);
-    n += try wire.writeVi(dst[n..], 0);
-    if (dst.len - n < value.len) return error.NoSpace;
-    @memcpy(dst[n..][0..value.len], value);
-    return n + value.len;
-}
-
-fn readToken(bytes: []const u8) Error![]const u8 {
-    var pos: usize = 0;
-    const alias = try wire.readVi(bytes, &pos);
-    if (alias != 0x03) return error.Malformed;
-    _ = try wire.readVi(bytes, &pos);
-    return bytes[pos..];
 }
 
 test "client and server SETUP round-trip" {

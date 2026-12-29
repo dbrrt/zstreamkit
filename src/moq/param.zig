@@ -87,7 +87,7 @@ pub const Fill = struct {
 
 pub const Params = struct {
     object_timeout: ?u64 = null,
-    /// The Token structure. `message.readToken` decodes it.
+    /// The Token structure. `token.read` decodes it.
     token: ?[]const u8 = null,
     rendezvous: ?u64 = null,
     subgroup_timeout: ?u64 = null,

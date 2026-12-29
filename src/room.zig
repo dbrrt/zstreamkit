@@ -3,6 +3,7 @@ const bolt = @import("bolt");
 const bind = @import("moq/bind.zig");
 const relay_mod = @import("relay.zig");
 const udp = @import("udp.zig");
+const stop_mod = @import("stop.zig");
 const Media = @import("rtc/media.zig").Media;
 const turn_server = @import("turn/server.zig");
 
@@ -109,12 +110,19 @@ pub fn start(config: Config) !void {
         // One worker owns every QUIC connection, so a publish can queue a packet on a subscriber.
         limits.workers = 1;
     }
+    const stopping = try stop_mod.install();
+    defer stopping.restore();
     var server = bolt.Server.init(config.address, config.port, &Web.handler, limits);
     if (config.http3) {
         bind.install(quicHooks());
         server.quic_alpn = &moq_alpn;
         server.quic_app = bind.onPacket;
         server.quic_close = bind.onClose;
+    }
+    const stopper = try std.Thread.spawn(.{}, stop_mod.run, .{&server});
+    defer {
+        stop_mod.stop();
+        stopper.join();
     }
     try server.run();
 }
@@ -135,6 +143,7 @@ pub fn quicHooks() bind.Hooks {
         .unsubscribe = unsubscribeHook,
         .depart = departHook,
         .grants = grantsHook,
+        .authorize = authorizeHook,
         .tracks = tracksHook,
     };
 }
@@ -145,6 +154,18 @@ fn grantsHook(session: u32) anyerror!bind.Grants {
     const owner = &hub.relay.sessions[session];
     if (!owner.used) return error.NotFound;
     return .{ .publish = owner.can_publish, .subscribe = owner.can_subscribe, .identity = owner.identity[0..owner.identity_len] };
+}
+
+fn authorizeHook(session: u32, token: []const u8) anyerror!void {
+    const grant = try openToken(token);
+    lock();
+    defer unlock();
+    const owner = &hub.relay.sessions[session];
+    const room = roomBySession(session) orelse return error.NotFound;
+    if (!std.mem.eql(u8, room.nameSlice(), grant.roomSlice())) return error.Forbidden;
+    if (!std.mem.eql(u8, owner.identity[0..owner.identity_len], grant.identitySlice())) return error.Forbidden;
+    owner.can_publish = owner.can_publish or grant.publish;
+    owner.can_subscribe = owner.can_subscribe or grant.subscribe;
 }
 
 fn tracksHook(session: u32) void {

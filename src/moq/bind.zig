@@ -3,7 +3,9 @@ const bolt = @import("bolt");
 const message = @import("message.zig");
 const object = @import("object.zig");
 const wire_codec = @import("wire.zig");
+const auth = @import("token.zig");
 const relay = @import("../relay.zig");
+const udp = @import("../udp.zig");
 
 pub const Subscribed = struct {
     alias: u64,
@@ -45,6 +47,8 @@ pub const Hooks = struct {
     /// The QUIC connection is about to be wiped. `session` already joined.
     depart: *const fn (session: u32) void,
     grants: *const fn (session: u32) anyerror!Grants,
+    /// Add what `token` grants to the session. The token names the same room and identity.
+    authorize: *const fn (session: u32, token: []const u8) anyerror!void,
     /// Call `syncTracks` for the room of `session`.
     tracks: *const fn (session: u32) void,
 };
@@ -133,6 +137,8 @@ const no_stream = std.math.maxInt(u64);
 const stream_cap = relay.max_payload + 128;
 /// One QUIC packet can carry about this much STREAM payload. The rest waits for the next packet.
 const quic_chunk = 1000;
+/// Packets `push` sends to one connection in a row.
+const push_packets = 32;
 
 const Stream = struct {
     used: bool = false,
@@ -175,6 +181,11 @@ const Link = struct {
     session: u32 = 0,
     joined: bool = false,
     setup_sent: bool = false,
+    /// GOAWAY went out.
+    told: bool = false,
+    /// A close frame went out. The worker frees the connection on its next datagram.
+    closing: bool = false,
+    tokens: auth.Cache = .{},
     /// Bytes already sent on the server control stream, so GOAWAY continues it.
     control_off: u64 = 0,
     next_uni: u64 = 7,
@@ -246,22 +257,101 @@ pub fn forget(session: u32) void {
     }
 }
 
-/// The worker is about to wipe `conn`. Drop the participant when this connection had joined.
 /// Queue GOAWAY on every joined control stream. The next packet carries it.
 pub fn goaway() void {
     draining = true;
     var msg: [32]u8 = undefined;
     const n = message.writeGoaway(&msg, "", 0) catch return;
     for (links) |*link| {
-        if (!link.used or !link.joined) continue;
+        if (!link.used or !link.joined or link.told or link.closing) continue;
         const conn = link.conn orelse continue;
         var frame: [64]u8 = undefined;
         const framed = bolt.quic.writeStream(&frame, 3, link.control_off, msg[0..n], false) catch continue;
         if (!bolt.quic.queueFrames(conn, frame[0..framed])) continue;
         link.control_off += n;
+        link.told = true;
     }
 }
 
+pub const Drain = enum {
+    /// GOAWAY, then what is queued.
+    announce,
+    /// Also close each connection that has nothing left to send.
+    finish,
+    /// Close every connection.
+    force,
+};
+
+/// One step of a shutdown. Returns how many connections are still open.
+pub fn drain(step: Drain) usize {
+    goaway();
+    var open: usize = 0;
+    for (links) |*link| {
+        if (!link.used or link.closing) continue;
+        const conn = link.conn orelse continue;
+        // What went out in the step before has had time to arrive.
+        const empty = link.out_count == 0 and conn.send_len == 0;
+        if (step == .force or (step == .finish and empty)) closeLink(link, message.close_none) else open += 1;
+    }
+    flushAll();
+    return open;
+}
+
+/// Send what is queued without waiting for a datagram to arrive. `fd` is the UDP socket of the worker.
+pub fn push(fd: std.posix.fd_t) void {
+    for (links) |*link| {
+        if (!link.used) continue;
+        const conn = link.conn orelse continue;
+        for (0..push_packets) |_| {
+            flushOut(link);
+            if (conn.send_len == 0 or !conn.levels[2].installed or conn.peer_cid_count == 0 or !conn.path.verified) break;
+            var packet: [2048]u8 = undefined;
+            const pn = conn.spaces[2].next_send;
+            const n = bolt.quic.writeShortPacket(&packet, conn.peer_cids[0].slice(), conn.send_buf[0..conn.send_len], conn.levels[2].server, pn) catch break;
+            conn.spaces[2].next_send = pn + 1;
+            conn.send_len = 0;
+            conn.want_send = false;
+            udp.send(fd, packet[0..n], .{ .port = conn.path.port, .addr = @bitCast(conn.path.addr) });
+        }
+    }
+}
+
+/// Close a session from outside its own packet.
+fn closeLink(link: *Link, code: u64) void {
+    const conn = link.conn orelse return;
+    clearOut(link);
+    if (link.joined and link.session < by_session.len) by_session[link.session] = null;
+    var frame: [16]u8 = undefined;
+    const n = closeFrame(&frame, code);
+    if (!bolt.quic.queueFrames(conn, frame[0..n])) {
+        conn.send_len = 0;
+        _ = bolt.quic.queueFrames(conn, frame[0..n]);
+    }
+    link.closing = true;
+    conn.discard = true;
+}
+
+/// Close the session whose packet is being read. The reply carries the close.
+fn closeSession(visit: anytype, code: u64) void {
+    const conn = visit.link.conn orelse return;
+    var frame: [16]u8 = undefined;
+    const n = closeFrame(&frame, code);
+    if (visit.wrote.* + n > visit.out.len) visit.wrote.* = 0;
+    @memcpy(visit.out[visit.wrote.*..][0..n], frame[0..n]);
+    visit.wrote.* += n;
+    visit.link.closing = true;
+    conn.discard = true;
+}
+
+/// CONNECTION_CLOSE from the application, with no reason.
+fn closeFrame(dst: *[16]u8, code: u64) usize {
+    dst[0] = 0x1d;
+    const n = 1 + (bolt.quic.writeVarint(dst[1..], code) catch unreachable);
+    dst[n] = 0;
+    return n + 1;
+}
+
+/// The worker is about to wipe `conn`. Drop the participant when this connection had joined.
 pub fn onClose(conn: *bolt.quic.QuicConn) void {
     const link = linkByConn(conn) orelse return;
     const session = link.session;
@@ -281,6 +371,7 @@ pub fn onPacket(conn: *bolt.quic.QuicConn, payload: []const u8, out: []u8) usize
     const api = hooks orelse return 0;
     flushAll();
     const link = linkFor(conn);
+    if (link.closing) return 0;
     var wrote: usize = 0;
     const Visit = struct {
         link: *Link,
@@ -297,7 +388,7 @@ pub fn onPacket(conn: *bolt.quic.QuicConn, payload: []const u8, out: []u8) usize
 
 fn walk(visit: anytype, payload: []const u8) void {
     var pos: usize = 0;
-    while (pos < payload.len) {
+    while (pos < payload.len and !visit.link.closing) {
         const b = payload[pos];
         if (b & 0xf8 == 0x08) {
             pos += 1;
@@ -381,12 +472,13 @@ fn pullControl(visit: anytype, stream: *Stream) void {
     while (stream.len > 0) {
         const msg = message.readMessage(stream.bytes[0..stream.len]) catch |err| {
             if (err == error.Truncated and !stream.fin) return;
+            if (err == error.FieldLength) return closeSession(visit, message.close_field_length);
             if (stream.id % 4 == 0 and !stream.begun) closeRequest(visit, stream.id, message.err_malformed_track, "message");
             return;
         };
         handle(visit, stream.id, msg);
         stream.begun = true;
-        if (!stream.used) return;
+        if (!stream.used or visit.link.closing) return;
         const rest = stream.len - msg.consumed;
         std.mem.copyForwards(u8, stream.bytes[0..rest], stream.bytes[msg.consumed..stream.len]);
         stream.len = @intCast(rest);
@@ -394,6 +486,17 @@ fn pullControl(visit: anytype, stream: *Stream) void {
 }
 
 fn handle(visit: anytype, stream_id: u64, msg: message.Message) void {
+    if (draining and visit.link.joined) switch (msg.type_id) {
+        message.subscribe_type,
+        message.publish_type,
+        message.fetch_type,
+        message.track_status_type,
+        message.publish_namespace_type,
+        message.subscribe_namespace_type,
+        message.subscribe_tracks_type,
+        => return closeRequest(visit, stream_id, message.err_going_away, "goaway"),
+        else => {},
+    };
     switch (msg.type_id) {
         message.setup_type => handleSetup(visit, msg.body),
         message.subscribe_type => handleSubscribe(visit, stream_id, msg.body),
@@ -417,7 +520,9 @@ fn handle(visit: anytype, stream_id: u64, msg: message.Message) void {
 fn handleSetup(visit: anytype, body: []const u8) void {
     if (draining) return;
     if (visit.link.joined) return;
-    const view = message.readSetup(body, false) catch return;
+    const view = message.readSetup(body, false) catch |err| {
+        return closeSession(visit, if (err == error.Role) message.close_role else message.close_protocol);
+    };
     const parsed = credentials(view) orelse return;
     const session = visit.api.admit(parsed.token, parsed.room) catch return;
     visit.link.joined = true;
@@ -425,20 +530,52 @@ fn handleSetup(visit: anytype, body: []const u8) void {
     const room_len = @min(parsed.room.len, visit.link.room.len);
     @memcpy(visit.link.room[0..room_len], parsed.room[0..room_len]);
     visit.link.room_len = @intCast(room_len);
+    // An alias that does not fit is dropped here. The token still joined the session.
+    if (view.token_alias) |alias| visit.link.tokens.register(alias, view.token) catch {};
     if (session < by_session.len) by_session[session] = visit.link.conn;
     if (visit.link.setup_sent) return;
     var setup_buf: [256]u8 = undefined;
-    const n = message.writeSetup(&setup_buf, .{ .server = true }) catch return;
+    const n = message.writeSetup(&setup_buf, .{ .server = true, .max_auth_cache = auth.cache_size }) catch return;
     if (emit(visit, 3, 0, setup_buf[0..n], false)) {
         visit.link.setup_sent = true;
         visit.link.control_off = n;
     }
 }
 
+/// Resolve the token of a request and add what it grants to the session. False when that refused it.
+fn authorize(visit: anytype, stream_id: u64, raw: ?[]const u8) bool {
+    const cache = &visit.link.tokens;
+    const token = auth.read(raw orelse return true) catch {
+        closeSession(visit, message.close_token_malformed);
+        return false;
+    };
+    const value = switch (token) {
+        .value => |value| value,
+        .use => |alias| cache.get(alias) orelse return refuseToken(visit, stream_id, message.err_malformed_token),
+        .register => |entry| blk: {
+            cache.register(entry.alias, entry.value) catch |err| {
+                closeSession(visit, if (err == error.Duplicate) message.close_token_duplicate else message.close_token_overflow);
+                return false;
+            };
+            break :blk entry.value;
+        },
+        .delete => |alias| return cache.delete(alias) or refuseToken(visit, stream_id, message.err_malformed_token),
+    };
+    visit.api.authorize(visit.link.session, value) catch return refuseToken(visit, stream_id, message.err_unauthorized);
+    return true;
+}
+
+fn refuseToken(visit: anytype, stream_id: u64, code: u64) bool {
+    // A refused REQUEST_UPDATE leaves its subscription as it was.
+    if (subAt(visit.link, stream_id) != null) replyError(visit, stream_id, code, "token") else closeRequest(visit, stream_id, code, "token");
+    return false;
+}
+
 fn handleSubscribe(visit: anytype, stream_id: u64, body: []const u8) void {
     if (!visit.link.joined) return replyError(visit, stream_id, message.err_unauthorized, "setup");
     const view = message.readSubscribe(body) catch |err| return closeRequest(visit, stream_id, readCode(err), "subscribe");
     if (view.field_count < 2) return closeRequest(visit, stream_id, message.err_malformed_track, "subscribe");
+    if (!authorize(visit, stream_id, view.params.token)) return;
     var publisher: [relay.name_max]u8 = undefined;
     var track: [relay.name_max]u8 = undefined;
     if (view.fields[1].len > publisher.len or view.track.len > track.len) return closeRequest(visit, stream_id, message.err_malformed_track, "subscribe");
@@ -464,6 +601,7 @@ fn handleSubscribe(visit: anytype, stream_id: u64, body: []const u8) void {
 fn handlePublish(visit: anytype, stream_id: u64, body: []const u8) void {
     if (!visit.link.joined) return replyError(visit, stream_id, message.err_unauthorized, "setup");
     const view = message.readPublish(body) catch return closeRequest(visit, stream_id, message.err_malformed_track, "publish");
+    if (!authorize(visit, stream_id, view.params.token)) return;
     var track: [relay.name_max]u8 = undefined;
     if (view.track.len > track.len) return replyError(visit, stream_id, message.err_malformed_track, "publish");
     @memcpy(track[0..view.track.len], view.track);
@@ -486,6 +624,7 @@ fn handleOffer(visit: anytype, stream_id: u64, body: []const u8) void {
     const link = visit.link;
     if (!link.joined) return closeRequest(visit, stream_id, message.err_unauthorized, "setup");
     const view = message.readNamespaceRequest(body) catch |err| return closeRequest(visit, stream_id, readCode(err), "namespace");
+    if (!authorize(visit, stream_id, view.params.token)) return;
     const who = visit.api.grants(link.session) catch return closeRequest(visit, stream_id, message.err_unauthorized, "namespace");
     const fields = view.prefix.fields[0..view.prefix.len];
     const own = fields.len > 0 and std.mem.eql(u8, fields[0], link.room[0..link.room_len]) and (fields.len == 1 or std.mem.eql(u8, fields[1], who.identity));
@@ -567,6 +706,7 @@ fn handleWatch(visit: anytype, stream_id: u64, body: []const u8, tracks: bool) v
     const link = visit.link;
     if (!link.joined) return closeRequest(visit, stream_id, message.err_unauthorized, "setup");
     const view = message.readNamespaceRequest(body) catch |err| return closeRequest(visit, stream_id, readCode(err), "namespace");
+    if (!authorize(visit, stream_id, view.params.token)) return;
     const who = visit.api.grants(link.session) catch return closeRequest(visit, stream_id, message.err_unauthorized, "namespace");
     const fields = view.prefix.fields[0..view.prefix.len];
     const inside = fields.len == 0 or std.mem.eql(u8, fields[0], link.room[0..link.room_len]);
@@ -935,6 +1075,7 @@ fn rememberSub(link: *Link, stream: u64, request_id: u64, publisher: []const u8,
 fn handleUpdate(visit: anytype, stream_id: u64, body: []const u8) void {
     if (!visit.link.joined) return replyError(visit, stream_id, message.err_unauthorized, "setup");
     const update = message.readRequestUpdate(body) catch |err| return replyError(visit, stream_id, readCode(err), "update");
+    if (!authorize(visit, stream_id, update.params.token)) return;
     const sub = subAtMut(visit.link, stream_id) orelse return replyError(visit, stream_id, message.err_does_not_exist, "update");
     if (update.params.paused) |paused| {
         visit.api.pause(visit.link.session, paused) catch return replyError(visit, stream_id, message.err_internal, "pause");
@@ -964,6 +1105,7 @@ fn handleStatus(visit: anytype, stream_id: u64, body: []const u8) void {
     if (!visit.link.joined) return replyError(visit, stream_id, message.err_unauthorized, "setup");
     const view = message.readTrackStatus(body) catch return closeRequest(visit, stream_id, message.err_malformed_track, "status");
     if (view.field_count < 2) return closeRequest(visit, stream_id, message.err_malformed_track, "status");
+    if (!authorize(visit, stream_id, view.params.token)) return;
     const largest = visit.api.status(visit.link.session, view.fields[1], view.track) catch |err| {
         return replyError(visit, stream_id, requestCode(err), "status");
     };
@@ -977,6 +1119,7 @@ fn handleFetch(visit: anytype, stream_id: u64, body: []const u8) void {
     if (!visit.link.joined) return replyError(visit, stream_id, message.err_unauthorized, "setup");
     const view = message.readFetch(body) catch |err| return closeRequest(visit, stream_id, readCode(err), "fetch");
     if (view.field_count < 2) return closeRequest(visit, stream_id, message.err_malformed_track, "fetch");
+    if (!authorize(visit, stream_id, view.params.token)) return;
     const header_n = message.writeFetchHeader(&fetch_wire, view.request_id) catch return;
     const got = visit.api.fetch(visit.link.session, view.fields[1], view.track, view.range, fetch_wire[header_n..]) catch |err| {
         const code = if (err == error.NotFound) message.err_does_not_exist else if (err == error.Payload) message.err_invalid_range else requestCode(err);

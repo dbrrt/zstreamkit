@@ -1,5 +1,6 @@
 //! Live client for the room relay. `h3` fetches /v1/health. `moq` opens two
 //! moqt-23 sessions and checks that a subgroup object reaches the subscriber.
+//! `goaway` joins one session and waits for the relay to stop.
 const std = @import("std");
 const posix = std.posix;
 const bolt = @import("bolt");
@@ -25,7 +26,37 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("moq ok\n", .{});
         return;
     }
+    if (std.mem.eql(u8, args[1], "goaway")) {
+        if (args.len < 4) return error.Usage;
+        try waitGoaway(port, args[3]);
+        std.debug.print("goaway ok\n", .{});
+        return;
+    }
     return error.Usage;
+}
+
+/// GOAWAY on the control stream, then the close of the connection.
+fn waitGoaway(port: u16, token: []const u8) !void {
+    var session = try Session.open(port, zstreamkit.alpn);
+    defer session.close();
+    var path: [400]u8 = undefined;
+    var msg: [512]u8 = undefined;
+    const setup_n = try zstreamkit.message.writeSetup(&msg, .{
+        .authority = "127.0.0.1",
+        .path = std.fmt.bufPrint(&path, "/demo?t={s}", .{token}) catch return error.NoSpace,
+    });
+    var frame: [600]u8 = undefined;
+    try expectSetup(try session.roundtrip(frame[0..try quic.writeStream(&frame, 2, 0, msg[0..setup_n], false)]));
+    std.debug.print("joined\n", .{});
+    var told = false;
+    while (true) {
+        const payload = try session.recvApp();
+        if (quic.closesConnection(payload)) return if (told) {} else error.Goaway;
+        var bytes: [64]u8 = undefined;
+        const n = appendStreams(payload, &bytes);
+        const got = zstreamkit.message.readMessage(bytes[0..n]) catch continue;
+        if (got.type_id == zstreamkit.message.goaway_type) told = true;
+    }
 }
 
 fn moqFanout(port: u16, alice: []const u8, bob: []const u8) !void {
