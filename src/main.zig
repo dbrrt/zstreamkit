@@ -15,6 +15,8 @@ pub fn main(init: std.process.Init) !void {
     var api_key: []const u8 = default_key;
     var cert: []const u8 = dev_cert;
     var key: []const u8 = dev_key;
+    var rtc_port: ?u16 = null;
+    var turn_port: ?u16 = null;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -41,9 +43,17 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             if (i >= args.len) return error.MissingKey;
             key = try readPem(arena, init.io, args[i]);
+        } else if (std.mem.eql(u8, arg, "--rtc-port")) {
+            i += 1;
+            if (i >= args.len) return error.MissingRtcPort;
+            rtc_port = std.fmt.parseInt(u16, args[i], 10) catch return error.BadPort;
+        } else if (std.mem.eql(u8, arg, "--turn-port")) {
+            i += 1;
+            if (i >= args.len) return error.MissingTurnPort;
+            turn_port = std.fmt.parseInt(u16, args[i], 10) catch return error.BadPort;
         } else if (std.mem.eql(u8, arg, "--help")) {
             std.log.info(
-                "usage: zstreamkit [--addr 127.0.0.1] [--port 8080] [--http3] [--cert file] [--key file] [--api-key secret]",
+                "usage: zstreamkit [--addr 127.0.0.1] [--port 8080] [--http3] [--cert file] [--key file] [--api-key secret] [--rtc-port port] [--turn-port port]",
                 .{},
             );
             return;
@@ -69,6 +79,8 @@ pub fn main(init: std.process.Init) !void {
         .cert_pem = cert,
         .key_pem = key,
         .api_key = api_key,
+        .rtc_port = rtc_port,
+        .turn_port = turn_port,
     });
 }
 

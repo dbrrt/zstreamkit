@@ -23,4 +23,8 @@ test {
     _ = object_mod;
     _ = relay_mod;
     _ = room_mod;
+    _ = @import("udp.zig");
+    _ = @import("rtc/media.zig");
+    _ = @import("turn/stun.zig");
+    _ = @import("turn/server.zig");
 }

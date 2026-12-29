@@ -2,6 +2,9 @@ const std = @import("std");
 const bolt = @import("bolt");
 const bind = @import("moq/bind.zig");
 const relay_mod = @import("relay.zig");
+const udp = @import("udp.zig");
+const Media = @import("rtc/media.zig").Media;
+const turn_server = @import("turn/server.zig");
 
 const name_max = relay_mod.name_max;
 const max_rooms = 32;
@@ -79,10 +82,22 @@ pub const Config = struct {
     cert_pem: []const u8 = "",
     key_pem: []const u8 = "",
     api_key: []const u8,
+    /// UDP port for browser media. Null opens no socket.
+    rtc_port: ?u16 = null,
+    /// UDP port for STUN and TURN. Null opens no socket.
+    turn_port: ?u16 = null,
 };
 
 pub fn start(config: Config) !void {
     try boot(std.heap.page_allocator, config.api_key, config.address, config.port);
+    var media: Media = .{};
+    var media_listener: udp.Listener(Media) = .{ .context = &media };
+    if (config.rtc_port) |port| try media_listener.start(config.address, port);
+    defer media_listener.stop();
+    var turn: turn_server.Server = .{};
+    var turn_listener: udp.Listener(turn_server.Server) = .{ .context = &turn };
+    if (config.turn_port) |port| try turn_listener.start(config.address, port);
+    defer turn_listener.stop();
     var limits: bolt.Limits = .{};
     // Browser preflight is OPTIONS. Room deletes are DELETE. Both need the extended method set.
     limits.allow_extended_methods = true;

@@ -1,6 +1,6 @@
 # zstreamkit waves
 
-This file is the plan for the next 50 waves, `051` through `100`. Waves `001` through `006`, `027`, `029`, `033`, `034`, and `046` landed. Wave `013` writes `GOAWAY` and refuses a later SETUP. Process shutdown still needs a stop hook.
+This file is the plan for waves `051` through `150`. `051` through `100` finish the MoQ relay. `101` through `150` add browser video and a built-in TURN server. Waves `001` through `006`, `027`, `029`, `033`, `034`, `046`, and `108` through `111` landed. Wave `013` writes `GOAWAY` and refuses a later SETUP. Process shutdown still needs a stop hook.
 
 Do not restore `specs/`, `.specify/`, or a Spec Kit tree. Tests stay in Zig sources. A wave lands with `zig build test`. A change to fanout, buffering, or the QUIC bind also runs the live probe it touches. A new flag defaults off. Docs for a wave name what the caller sends and what the relay returns.
 
@@ -22,7 +22,7 @@ Each wave is one shippable slice. Later waves wait on the depends line. A wave t
 
 ## Rules for every wave
 
-- Name draft-ietf-moq-transport-23, or the HTTP rule the wave follows.
+- Name draft-ietf-moq-transport-23, or the HTTP rule or RFC the wave follows.
 - Keep the public HTTP API small. A new route is added only when a caller needs it.
 - Fail closed. An unsupported control message, filter, or encoding is rejected before the relay stores or forwards it.
 - Leave the HTTP/1.1 room path on bolt. MoQ stays in `src/moq/`.
@@ -547,11 +547,541 @@ Cut `0.1.0` after the docs wave and the protocol waves those docs name. The vers
 
 ---
 
+# Video and TURN, `101` through `150`
+
+A browser cannot open a raw `moqt-23` session, and bolt has no WebTransport. Browser video therefore uses WebRTC: WHIP to publish, WHEP to play. The relay turns each encoded frame into a MoQ object, so a browser and a native MoQ peer share one track. Nothing is transcoded.
+
+TURN is part of the same process. It serves browsers whose network blocks direct UDP to the media port. A native MoQ session does not use it.
+
+- STUN and TURN live in `src/turn/`. ICE, DTLS, SRTP, RTP, and SDP live in `src/rtc/`. Cryptographic primitives come from `std.crypto`.
+- A wave here names its RFC. Every parser treats input as hostile and returns an error on a bad length.
+- `--rtc-port` and `--turn-port` default off. With both off, no extra socket or thread exists.
+
+## Video objects
+
+### 101 — Stored objects above 16 KiB
+
+`--max-object` lets the relay store one object up to 256 KiB, so a keyframe survives for a late joiner. The default stays 16 KiB.
+
+- In: the flag, one 100 KiB object, one late subscriber.
+- Out: a cap above 256 KiB.
+- Depends: 079.
+- Gate: the late subscriber receives all 100 KiB. A default relay allocates no more than it does today.
+- Done when: tests cover the large object, the default refusal, and the arena size.
+
+### 102 — Video track description
+
+Track announce accepts optional `kind`, `codec`, `width`, and `height`. Codecs are `h264`, `vp8`, and `opus`. Any other codec is 400.
+
+- In: one described track, one track without a description.
+- Out: codec negotiation, AV1, H.265.
+- Depends: none.
+- Gate: the described track keeps its fields. A plain announce behaves as today.
+- Done when: tests cover both announces and a refused codec.
+
+### 103 — JSON catalog
+
+Each room publishes `room` / `catalog.json` with the track descriptions from 102. The text `catalog` track stays.
+
+- In: one video track, one plain track.
+- Out: delta updates, removal of the text catalog.
+- Depends: 102.
+- Gate: the JSON names both tracks and the codec of the first. The text catalog is unchanged.
+- Done when: tests cover publish, unpublish, and leave.
+
+### 104 — Frame timestamp and keyframe mark
+
+A video object carries its capture timestamp and a keyframe mark as object properties, following the MoQ LOC draft. The wave pins the draft version it reads.
+
+- In: one keyframe, one delta frame.
+- Out: encrypted payloads, per-frame codec changes.
+- Depends: 064.
+- Gate: a subscriber reads the same timestamp and mark the publisher wrote.
+- Done when: tests cover both frames and a truncated property.
+
+### 105 — A group starts at a keyframe
+
+On a described video track, the first object of each group must be a keyframe. A delta frame that opens a group is dropped and counted.
+
+- In: one good group, one group that opens with a delta frame.
+- Out: plain tracks, which stay unchecked.
+- Depends: 102, 104.
+- Gate: a current-group subscriber always receives a keyframe first.
+- Done when: tests cover both groups and a plain track.
+
+### 106 — Skip to the next keyframe
+
+When a subscriber queue is full on a video track, the relay drops the rest of that group for that subscriber and resumes at the next keyframe. This replaces the wait from 076 on video tracks only.
+
+- In: one slow subscriber, one fast subscriber, two groups.
+- Out: bitrate estimation.
+- Depends: 076, 105.
+- Gate: the slow subscriber never receives a delta frame after a gap. The fast one receives every frame.
+- Done when: tests cover both subscribers and the skip count.
+
+### 107 — Audio beside video
+
+An `opus` track sits beside a video track of the same publisher on one clock. Audio is sent before video when both wait.
+
+- In: one audio track, one video track, a queue with both.
+- Out: mixing, active speaker.
+- Depends: 069, 102, 104.
+- Gate: the audio object leaves first. Both timestamps share a clock.
+- Done when: tests cover the order and the timestamps.
+
+## Media socket and STUN
+
+### 108 — Media UDP socket
+
+`--rtc-port` opens one UDP socket on its own thread. Packets are classified as STUN, DTLS, or RTP by first byte, as in RFC 7983. Everything else is dropped.
+
+- In: one packet of each class, one unknown packet.
+- Out: handling of any class, IPv6.
+- Depends: none.
+- Gate: each packet reaches the right counter. Without the flag, no socket opens.
+- Done when: tests cover the classes, the default, and a clean thread stop.
+
+### 109 — STUN messages
+
+Read and write STUN messages from RFC 8489, with XOR-MAPPED-ADDRESS, ERROR-CODE, and FINGERPRINT.
+
+- In: the RFC 5769 test vectors.
+- Out: a socket.
+- Depends: none.
+- Gate: the vectors decode and encode to the same bytes. A bad length, cookie, or fingerprint is an error.
+- Done when: tests cover the vectors and each refusal.
+
+### 110 — STUN message integrity
+
+MESSAGE-INTEGRITY covers short-term credentials for ICE and long-term credentials for TURN. The compare is constant time.
+
+- In: the RFC 5769 vectors for both credential kinds.
+- Out: MESSAGE-INTEGRITY-SHA256, userhash.
+- Depends: 109.
+- Gate: one changed byte fails the check.
+- Done when: tests cover both kinds and a changed byte.
+
+### 111 — STUN binding on the TURN port
+
+`--turn-port` opens a UDP socket that answers a Binding request with the sender address.
+
+- In: one Binding request over loopback.
+- Out: Allocate.
+- Depends: 108, 109.
+- Gate: the reply names the sender address and port. A malformed request gets no reply.
+- Done when: tests cover both requests and the closed default.
+
+## TURN
+
+### 112 — TURN credentials
+
+`POST /v1/turn` with a room token returns `iceServers` with a username that expires and an HMAC password. `--turn-secret` sets the key. A TURN listen with the default API key and no secret refuses to start on a non-loopback address.
+
+- In: one room token, one missing token.
+- Out: static users, an external credential service.
+- Depends: 110.
+- Gate: the password verifies until its expiry, then fails. A missing token is 401.
+- Done when: tests cover the reply, the expiry, and the start refusal.
+
+### 113 — Allocate
+
+Allocate from RFC 8656 returns a relayed UDP address. The first request gets 401 with realm and nonce. An old nonce gets 438.
+
+- In: the 401, the authenticated retry, one stale nonce.
+- Out: TCP allocations from RFC 6062, EVEN-PORT, reservation tokens.
+- Depends: 111, 112.
+- Gate: a valid client gets one relayed address and a lifetime. A wrong password gets none.
+- Done when: tests cover the four replies and a retransmitted request.
+
+### 114 — Refresh and expiry
+
+Refresh extends an allocation. Lifetime 0 or an expired timer closes its socket.
+
+- In: one refresh, one delete, one expiry.
+- Out: mobility.
+- Depends: 113.
+- Gate: no socket stays open after delete or expiry.
+- Done when: tests cover all three with a test clock.
+
+### 115 — Peer address policy
+
+A TURN peer may not be loopback, private, link-local, multicast, or a cloud metadata address. The relay's own media address is the one exception. `--turn-allow` adds a range.
+
+- In: one refused address per class, the media address, one allowed range.
+- Out: a deny flag, DNS names.
+- Depends: 113.
+- Gate: every blocked class returns 403, including IPv4-mapped IPv6 forms.
+- Done when: tests cover each class. This lands before any wave that forwards data.
+
+### 116 — Permissions
+
+CreatePermission lets one peer address send to the allocation for five minutes. A packet from any other peer is dropped.
+
+- In: one permitted peer, one other peer.
+- Out: permission by port.
+- Depends: 115.
+- Gate: only the permitted peer gets through, and not after the permission expires.
+- Done when: tests cover both peers and the expiry.
+
+### 117 — Send and Data indications
+
+Send carries client bytes to a permitted peer. Data carries peer bytes back.
+
+- In: one packet each way.
+- Out: channels, DONT-FRAGMENT.
+- Depends: 116.
+- Gate: both payloads arrive unchanged. A Send with no permission is dropped.
+- Done when: tests cover both directions and the drop.
+
+### 118 — Channels
+
+ChannelBind maps a channel number to a peer, and ChannelData carries media with a four-byte header.
+
+- In: one bind, data both ways, one conflicting bind.
+- Out: a wider channel range.
+- Depends: 117.
+- Gate: ChannelData arrives unchanged. The conflicting bind is 400.
+- Done when: tests cover data, the conflict, and the ten-minute expiry.
+
+### 119 — Relay ports and external address
+
+`--turn-ports` limits the relayed port range. `--external-ip` is the address given to clients when the host is behind NAT. ICE candidates in 124 use it too.
+
+- In: a two-port range, an external address.
+- Out: address discovery, UPnP.
+- Depends: 113.
+- Gate: relayed ports stay in the range. A full range returns 508.
+- Done when: tests cover the range, the 508, and the advertised address.
+
+### 120 — TURN quotas
+
+Each identity has a cap on allocations and on bytes per second. The process has a total allocation cap. The defaults are finite.
+
+- In: one identity over each cap, one other identity.
+- Out: billing, quotas that survive restart.
+- Depends: 118.
+- Gate: the extra allocation is 486. The other identity is unaffected.
+- Done when: tests cover the three caps.
+
+### 121 — TURN over TCP
+
+The TURN port also accepts TCP clients, for networks that block UDP. The relayed side stays UDP.
+
+- In: split and joined STUN and ChannelData frames.
+- Out: RFC 6062 TCP peers.
+- Depends: 118.
+- Gate: framing survives any split. A slow client drops media instead of growing a buffer.
+- Done when: tests cover splits, padding, and the slow client.
+
+### 122 — TURN over TLS
+
+`--turns-port` serves TURN over TLS with the `--cert` pair. The wave first proves whether bolt's TLS 1.3 session can run without its HTTP server. If not, a bolt change comes first.
+
+- In: one `turns:` client.
+- Out: TLS 1.2, TURN over DTLS, sharing port 443 with HTTPS.
+- Depends: 121.
+- Gate: a TLS client allocates and passes data. A plain TCP client on that port is closed.
+- Done when: tests cover both clients, and `/v1/turn` lists the `turns:` URL only when it listens.
+
+### 123 — TURN metrics and probe
+
+Metrics add allocations, relayed bytes, auth failures, and refused peers. `zstreamkit-probe turn` allocates and echoes one packet.
+
+- In: one probe run, one bad password.
+- Out: per-user metrics.
+- Depends: 118.
+- Gate: the probe exits 0 only when the echo returns. No log or metric holds a password.
+- Done when: tests cover the counters, and the probe help names the mode.
+
+## WebRTC transport
+
+### 124 — SDP offer and answer
+
+Read a browser offer and write an answer with one bundled transport, rtcp-mux, and ICE-lite. Unsupported codecs are left out.
+
+- In: stored offers from Chrome, Firefox, and Safari.
+- Out: renegotiation, data channels.
+- Depends: 102.
+- Gate: each offer yields a valid answer. An offer with no shared codec is refused.
+- Done when: tests cover the three offers, the refusal, and a truncated offer.
+
+### 125 — ICE-lite
+
+The media port answers authenticated ICE checks from RFC 8445 and binds the nominated address to its session.
+
+- In: one good check, one wrong password, one address change.
+- Out: full ICE, trickle ICE, ICE restart.
+- Depends: 108, 110, 124.
+- Gate: only an authenticated check binds an address. Nothing is sent to an address that has not passed a check.
+- Done when: tests cover the three cases and consent expiry.
+
+### 126 — DTLS certificate
+
+The relay makes a self-signed P-256 certificate at start and puts its SHA-256 fingerprint in the answer.
+
+- In: one generated certificate.
+- Out: a persistent certificate, RSA.
+- Depends: 124.
+- Gate: an outside X.509 parser reads the certificate and agrees with the fingerprint.
+- Done when: tests cover the encoding and the fingerprint.
+
+### 127 — DTLS records and flights
+
+Read and write DTLS 1.2 records from RFC 6347, with fragments, reordering, replay checks, cookies, and retransmit.
+
+- In: split, reordered, duplicated, and lost handshake records.
+- Out: key exchange, DTLS 1.3.
+- Depends: 108.
+- Gate: a flight reassembles in any order. Buffers per session are bounded.
+- Done when: tests cover each case with a test clock.
+
+### 128 — DTLS handshake
+
+The relay completes a server handshake with ECDHE, ECDSA P-256, and AES-128-GCM. It checks the client certificate against the SDP fingerprint and exports SRTP keys.
+
+- In: one OpenSSL client, one wrong fingerprint.
+- Out: other suites, resumption, renegotiation.
+- Depends: 126, 127.
+- Gate: both sides export the same keys. A wrong fingerprint closes the session before media.
+- Done when: tests cover the handshake transcript and each refusal, and a local OpenSSL run passes. This wave needs a security review before a public listen.
+
+### 129 — SRTP and SRTCP
+
+Protect and unprotect RTP and RTCP with AES128_CM_HMAC_SHA1_80 from RFC 3711.
+
+- In: the RFC key derivation vectors, a sequence wrap, a replay.
+- Out: AEAD profiles, header encryption.
+- Depends: 128.
+- Gate: the vectors match. A changed or replayed packet is dropped.
+- Done when: tests cover the vectors, the wrap, and both drops.
+
+### 130 — Handoff to the bolt worker
+
+Bolt's worker owns each QUIC connection, so the media thread may not queue on one. It puts objects in a bounded queue that the worker drains. The wave checks whether bolt can be woken for this. If not, it needs a bolt wake hook.
+
+- In: one object from the media thread, one idle MoQ subscriber.
+- Out: more than one worker.
+- Depends: 108.
+- Gate: the idle subscriber receives the object without sending a packet first. The media thread never touches a QUIC connection.
+- Done when: tests cover the idle delivery, a full queue, and the reverse direction from MoQ to the media thread.
+
+## Publish and play
+
+### 131 — WHIP publish
+
+`POST /v1/rooms/:name/whip` follows RFC 9725. A publish token and an SDP offer return 201, an answer, and a session URL. DELETE on that URL ends it.
+
+- In: one offer, one subscribe-only token, one delete.
+- Out: PATCH, trickle ICE.
+- Depends: 125, 129.
+- Gate: a browser reaches the connected state. A subscribe-only token is 403.
+- Done when: tests cover the statuses, and one browser connects by hand.
+
+### 132 — H.264 from RTP
+
+Rebuild H.264 frames from RFC 6184 packets, and write each frame as one object. A keyframe opens a group.
+
+- In: single, STAP-A, and FU-A packets, one lost packet.
+- Out: B-frames, interleaved mode.
+- Depends: 101, 105, 131.
+- Gate: frames match the source bytes. A frame with a missing packet is never published.
+- Done when: tests cover each packet kind, the loss, and a sequence wrap.
+
+### 133 — VP8 from RTP
+
+Rebuild VP8 frames from RFC 7741 packets under the same rules as 132.
+
+- In: one keyframe, one delta frame, one lost packet.
+- Out: VP9, AV1.
+- Depends: 132.
+- Gate: frames match the source bytes. A keyframe opens a group.
+- Done when: tests cover the frames, the loss, and the payload descriptor forms.
+
+### 134 — Opus from RTP
+
+Each Opus packet from RFC 7587 becomes one object, with a timestamp on the publisher clock from RTCP sender reports.
+
+- In: one audio stream, one sender report.
+- Out: decoding, mixing.
+- Depends: 107, 131.
+- Gate: payloads match, and the timestamp lines up with the video track.
+- Done when: tests cover the payload and the clock before and after the first report.
+
+### 135 — WHEP playback session
+
+`POST /v1/rooms/:name/whep?publisher=alice` takes an offer and a subscribe token, and returns an answer for that publisher's audio and video. The wave pins the WHEP draft it follows.
+
+- In: one offer, one publish-only token, one missing publisher.
+- Out: several publishers on one session, layer selection.
+- Depends: 125, 129.
+- Gate: a browser connects. The refused cases are 403 and 404.
+- Done when: tests cover the statuses and DELETE.
+
+### 136 — Frames to RTP
+
+Split stored H.264 and VP8 frames and Opus objects into RTP packets of at most 1200 bytes for each WHEP viewer. Playback starts at the current keyframe.
+
+- In: one large keyframe, one late viewer.
+- Out: pacing.
+- Depends: 130, 132, 133, 134, 135.
+- Gate: a browser publishes, and a second browser and a MoQ peer both receive the same frames.
+- Done when: tests round-trip each codec, and one two-browser run passes by hand.
+
+### 137 — Keyframe request
+
+A new viewer or a gap sends one PLI to the WHIP publisher. Requests are limited to one per second per track.
+
+- In: one viewer PLI, a burst of PLIs.
+- Out: FIR, a keyframe request to a native MoQ publisher.
+- Depends: 136.
+- Gate: the burst yields one upstream PLI.
+- Done when: tests cover both cases.
+
+### 138 — Retransmission
+
+The relay answers a viewer NACK from a bounded packet history, and sends NACK for gaps in a WHIP stream.
+
+- In: one lost packet each way, one packet that is too old.
+- Out: RTX streams, FEC.
+- Depends: 136.
+- Gate: a lost packet arrives on the second try. An old one is ignored.
+- Done when: tests cover the three cases and the history cap.
+
+### 139 — RTCP reports
+
+Send receiver reports to publishers and sender reports to viewers. Metrics add loss and jitter.
+
+- In: one stream with known loss.
+- Out: per-viewer metric labels.
+- Depends: 136.
+- Gate: the report names the known loss. A viewer can align audio and video.
+- Done when: tests cover both reports.
+
+### 140 — Congestion feedback and pacing
+
+Viewers send transport-wide feedback. The relay paces packets and estimates each viewer's bitrate.
+
+- In: one link with a fixed cap, one free link.
+- Out: probing with padding, sharing the estimate with QUIC.
+- Depends: 139.
+- Gate: on the capped link the send rate settles below the cap. The free viewer is unaffected.
+- Done when: tests cover both with a simulated link.
+
+### 141 — Media session cleanup
+
+DELETE, lost consent, leave, kick, and room delete all free the media session, its tracks, and its catalog entries. Process stop closes them too.
+
+- In: each exit path.
+- Out: reconnect to the same session.
+- Depends: 060, 083, 136.
+- Gate: every path returns the session and track counts to zero.
+- Done when: tests cover each path.
+
+## Layers
+
+### 142 — Simulcast publish
+
+A WHIP offer with simulcast becomes one track per layer, such as `camera/low` and `camera/high`.
+
+- In: one offer with two `rid` layers.
+- Out: SVC, more than three layers.
+- Depends: 132, 133.
+- Gate: both layers appear in the JSON catalog with separate frames.
+- Done when: tests cover two layers and an offer without simulcast.
+
+### 143 — Layer switching
+
+A WHEP viewer gets the highest layer its estimated bitrate allows. A switch happens only at a keyframe.
+
+- In: a bitrate drop, then a recovery.
+- Out: switching for native MoQ peers, which subscribe to a layer by name.
+- Depends: 137, 140, 142.
+- Gate: RTP sequence and timestamps stay continuous over both switches.
+- Done when: tests cover both switches and a hold time that stops flapping.
+
+## Browser
+
+### 144 — HTTPS for the room API
+
+`--https` serves the room API and demo over TLS with the `--cert` pair. Browsers allow a camera only on a secure origin or localhost.
+
+- In: one HTTPS health request.
+- Out: ACME, a redirect from HTTP.
+- Depends: none.
+- Gate: health answers over HTTPS. The default listen stays plain HTTP.
+- Done when: tests cover both listens.
+
+### 145 — Camera in the demo
+
+The demo publishes camera and microphone by WHIP and plays another participant by WHEP. The text object demo stays.
+
+- In: two browser tabs, one refused camera permission.
+- Out: a screen share, a published JavaScript package.
+- Depends: 136, 137.
+- Gate: each tab shows the other. A refused permission shows a message.
+- Done when: Chrome, Firefox, and Safari each pass a run by hand.
+
+### 146 — TURN in the demo
+
+The demo gets `iceServers` from `/v1/turn` and offers a relay-only switch. It shows which path is in use.
+
+- In: relay-only over UDP, TCP, and TLS.
+- Out: automatic network tests.
+- Depends: 119, 122, 145.
+- Gate: video plays in each relay-only mode with direct UDP to the media port blocked.
+- Done when: the three modes pass by hand, and the page names the selected path.
+
+## Ship
+
+### 147 — Fuzz the packet parsers
+
+Fuzz STUN, TURN, SDP, DTLS, RTP, and RTCP readers with a seed set from earlier tests.
+
+- In: one fuzz target per reader.
+- Out: a hosted fuzz service.
+- Depends: 118, 128, 139.
+- Gate: a bounded run finds no crash, hang, or out-of-bounds read.
+- Done when: each found input is a regression test, and CI replays the seeds.
+
+### 148 — Media measurement
+
+A local command measures frames delivered, frames skipped, and added delay for direct, TURN, and MoQ paths, with and without loss. This wave is a measurement.
+
+- In: one publisher, several viewers, 0% and 2% loss.
+- Out: a speed claim, a comparison with another server.
+- Depends: 123, 138.
+- Gate: the command prints the counts for each path.
+- Done when: one local sample is stored with its machine and settings.
+
+### 149 — Video and TURN docs
+
+Guides cover WHIP, WHEP, TURN setup, firewall ports, and `--external-ip`. The security page covers `--turn-secret` and the peer policy. This wave is docs only.
+
+- In: the waves that have landed.
+- Out: a wave that has not landed.
+- Depends: 112, 119, 131, 135.
+- Gate: `openmint validate docs` passes. A new reader reaches video from the guide alone.
+- Done when: the docs build, and the README names video and TURN.
+
+### 150 — Package 0.2.0
+
+Cut `0.2.0` with video and TURN. The HTTP API and `start` from `0.1.0` stay compatible.
+
+- In: the version, release notes as Markdown bullets.
+- Out: a hosted TURN service.
+- Depends: 100, 141, 146, 147, 149.
+- Gate: `zig build test` passes, the review from 128 has no open finding, and the tag matches `.version`.
+- Done when: the version is `0.2.0`, and a relay with no new flag behaves like `0.1.0`.
+
+---
+
 ## Deferred
 
 - DVR of groups older than the current group.
-- A codec pipeline, transcoding, and layer switching beyond the `camera/low` track name.
-- WebRTC interop.
+- Transcoding, SVC, AV1, VP9, and H.265.
+- WebTransport. It waits on bolt, and would let a browser speak MoQ without WebRTC.
+- Recording, HLS, and RTMP ingest.
+- WebRTC data channels, full ICE, and TURN over IPv6.
 - Rewriting bolt's one-datagram-per-packet send path.
 - A public MoQ client library. The probe stays the in-tree client.
 
@@ -562,5 +1092,9 @@ Start with `051` through `054`. They finish FETCH replies and fail closed on a b
 Fanout `076` through `078`, `080`, and `081` can start immediately. `079` waits on `065`.
 
 Room waves `082` through `087` can start immediately. Operations `088` through `093`, `095`, and `098` can start immediately. `094` waits on `093`. `096` waits on `056`. `097` waits on `055`, `056`, and `060`. `099` waits on bolt. `100` waits on `097`.
+
+Video and TURN have three tracks that can run side by side. `108` through `111` landed, so TURN continues with `112` through `123`. WebRTC transport starts with `102`, `124`, and `127`, and `130` can start after `108`. Video objects need `064`, `069`, `076`, and `079` from the first half, so land those early. The tracks meet at `136`, the first browser-to-browser video. `144` can start immediately.
+
+Settle the two bolt questions first, in `122` and `130`. A bolt change there holds up everything behind it.
 
 A wave that misses its gate does not start the waves that depend on it.

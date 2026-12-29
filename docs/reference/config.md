@@ -23,6 +23,10 @@ try zstreamkit.start(.{
 | `http3` | Serve HTTP/3 and `moqt-23`. Default false |
 | `cert_pem` | Certificate PEM when `http3` is true |
 | `key_pem` | Key PEM when `http3` is true |
+| `rtc_port` | UDP port for browser media. Default off. It counts packets and does not answer yet |
+| `turn_port` | UDP port that answers a STUN Binding request with the sender address. Default off. TURN is not available yet |
+
+The command-line flags are `--rtc-port` and `--turn-port`. Each needs a UDP port that nothing else uses, including the `--http3` port.
 
 `http3` without a certificate and a key returns `error.Crypto`. `zstreamkit.alpn` is `moqt-23`. `zstreamkit.draft` is `23`.
 
