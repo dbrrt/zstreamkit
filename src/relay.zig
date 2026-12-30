@@ -1,7 +1,15 @@
 const std = @import("std");
 const message = @import("moq/message.zig");
 const object = @import("moq/object.zig");
+const param = @import("moq/param.zig");
 const wire = @import("moq/wire.zig");
+
+pub const StoredRef = struct {
+    origin: bool = false,
+    slot: u8 = 0,
+    group: u64 = 0,
+    object_id: u64 = 0,
+};
 
 pub const max_tracks = 64;
 pub const max_sessions = 128;
@@ -61,6 +69,7 @@ const Track = struct {
     slot_gen: [ring]u32 = [_]u32{0} ** ring,
     slot_len: [ring]u32 = [_]u32{0} ** ring,
     slot_group: [ring]u64 = [_]u64{0} ** ring,
+    slot_subgroup: [ring]u64 = [_]u64{0} ** ring,
     slot_object: [ring]u64 = [_]u64{0} ** ring,
     write_at: u8 = 0,
     publish_len: u16 = 0,
@@ -68,6 +77,7 @@ const Track = struct {
     origin_set: bool = false,
     origin_len: u32 = 0,
     origin_group: u64 = 0,
+    origin_subgroup: u64 = 0,
     origin_object: u64 = 0,
     origin_gen: u32 = 0,
     largest_set: bool = false,
@@ -261,11 +271,12 @@ pub const Relay = struct {
         const object_id = obj.object_id;
         track.slot_len[slot] = @intCast(n);
         track.slot_group[slot] = group;
+        track.slot_subgroup[slot] = obj.subgroup;
         track.slot_object[slot] = object_id;
         track.slot_gen[slot] +%= 1;
         if (track.slot_gen[slot] == 0) track.slot_gen[slot] = 1;
         track.write_at = (slot + 1) % ring;
-        self.noteOrigin(track, track_index, group, object_id, mem[0..n]);
+        self.noteOrigin(track, track_index, group, obj.subgroup, object_id, mem[0..n]);
         noteLargest(track, group, object_id);
         self.objects +%= 1;
         var s: u8 = 0;
@@ -296,6 +307,56 @@ pub const Relay = struct {
 
     pub fn findTrack(self: *Relay, room_name: []const u8, publisher: []const u8, track_name: []const u8) ?u16 {
         return self.find(room_name, publisher, track_name);
+    }
+
+    /// Objects in the ring and origin matching `range` and range filters, sorted by `order`
+    /// (groups ascending or descending, objects ascending within a group).
+    pub fn storedObjects(
+        self: *const Relay,
+        track_index: u16,
+        range: message.FetchRange,
+        order: param.Order,
+        subgroups: param.Ranges,
+        object_ids: param.Ranges,
+        out: *[ring + 1]StoredRef,
+    ) u8 {
+        if (track_index >= max_tracks or !self.tracks[track_index].used) return 0;
+        const track = &self.tracks[track_index];
+        var n: u8 = 0;
+        var has_origin_in_ring = false;
+        var s: u8 = 0;
+        while (s < ring) : (s += 1) {
+            if (track.slot_gen[s] == 0) continue;
+            const g = track.slot_group[s];
+            const o = track.slot_object[s];
+            const sg = track.slot_subgroup[s];
+            if (!inRange(g, o, range, track)) continue;
+            if (!subgroups.pass(sg) or !object_ids.pass(o)) continue;
+            if (track.origin_set and g == track.origin_group and o == track.origin_object and sg == track.origin_subgroup) {
+                has_origin_in_ring = true;
+            }
+            insertStored(out, &n, .{ .origin = false, .slot = s, .group = g, .object_id = o }, order);
+        }
+        if (track.origin_set and !has_origin_in_ring) {
+            const g = track.origin_group;
+            const o = track.origin_object;
+            if (inRange(g, o, range, track) and subgroups.pass(track.origin_subgroup) and object_ids.pass(o)) {
+                insertStored(out, &n, .{ .origin = true, .slot = 0, .group = g, .object_id = o }, order);
+            }
+        }
+        return n;
+    }
+
+    pub fn latestRef(self: *const Relay, track_index: u16, subgroups: param.Ranges, object_ids: param.Ranges) ?StoredRef {
+        if (track_index >= max_tracks or !self.tracks[track_index].used) return null;
+        const track = &self.tracks[track_index];
+        const slot = latest(track) orelse return null;
+        if (!subgroups.pass(track.slot_subgroup[slot]) or !object_ids.pass(track.slot_object[slot])) return null;
+        return .{ .origin = false, .slot = slot, .group = track.slot_group[slot], .object_id = track.slot_object[slot] };
+    }
+
+    pub fn copyRef(self: *Relay, track: u16, ref: StoredRef, dst: []u8) ?[]u8 {
+        return if (ref.origin) self.copyOrigin(track, dst) else self.copySlot(track, ref.slot, dst);
     }
 
     /// Objects still in the ring, oldest first, that fall inside `range`.
@@ -515,12 +576,13 @@ pub const Relay = struct {
         sub.head = next;
     }
 
-    fn noteOrigin(self: *Relay, track: *Track, track_index: u16, group: u64, object_id: u64, encoded: []const u8) void {
+    fn noteOrigin(self: *Relay, track: *Track, track_index: u16, group: u64, subgroup: u64, object_id: u64, encoded: []const u8) void {
         const replace = !track.origin_set or group > track.origin_group or (group == track.origin_group and object_id < track.origin_object);
         if (!replace or self.origin.len == 0 or encoded.len > slot_size) return;
         @memcpy(self.originSlice(track_index)[0..encoded.len], encoded);
         track.origin_len = @intCast(encoded.len);
         track.origin_group = group;
+        track.origin_subgroup = subgroup;
         track.origin_object = object_id;
         track.origin_gen +%= 1;
         if (track.origin_gen == 0) track.origin_gen = 1;
@@ -546,6 +608,24 @@ fn noteLargest(track: *Track, group: u64, object_id: u64) void {
     track.largest_set = true;
     track.largest_group = group;
     track.largest_object = object_id;
+}
+
+fn insertStored(out: *[ring + 1]StoredRef, n: *u8, item: StoredRef, order: param.Order) void {
+    var at: u8 = 0;
+    while (at < n.*) : (at += 1) {
+        const other = out[at];
+        const before = switch (order) {
+            .ascending => item.group < other.group or (item.group == other.group and item.object_id < other.object_id),
+            .descending => item.group > other.group or (item.group == other.group and item.object_id < other.object_id),
+        };
+        if (before) {
+            var shift = n.*;
+            while (shift > at) : (shift -= 1) out[shift] = out[shift - 1];
+            break;
+        }
+    }
+    out[at] = item;
+    n.* += 1;
 }
 
 fn inRange(group: u64, object_id: u64, range: message.FetchRange, track: *const Track) bool {
