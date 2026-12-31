@@ -18,13 +18,27 @@ const fingerprint_xor: u32 = 0x5354554e;
 pub const Class = enum(u2) { request = 0, indication = 1, success = 2, failure = 3 };
 
 pub const binding: u12 = 0x001;
+/// The TURN methods of RFC 8656 §17.
+pub const allocate: u12 = 0x003;
+pub const refresh: u12 = 0x004;
+pub const send: u12 = 0x006;
+pub const data: u12 = 0x007;
+pub const create_permission: u12 = 0x008;
+pub const channel_bind: u12 = 0x009;
 
 pub const attr_username: u16 = 0x0006;
 pub const attr_integrity: u16 = 0x0008;
 pub const attr_error: u16 = 0x0009;
 pub const attr_unknown: u16 = 0x000a;
+pub const attr_channel: u16 = 0x000c;
+pub const attr_lifetime: u16 = 0x000d;
+pub const attr_xor_peer: u16 = 0x0012;
+pub const attr_data: u16 = 0x0013;
 pub const attr_realm: u16 = 0x0014;
 pub const attr_nonce: u16 = 0x0015;
+pub const attr_xor_relayed: u16 = 0x0016;
+pub const attr_family: u16 = 0x0017;
+pub const attr_transport: u16 = 0x0019;
 pub const attr_xor_address: u16 = 0x0020;
 pub const attr_fingerprint: u16 = 0x8028;
 
@@ -230,7 +244,7 @@ fn xorMask(transaction: [12]u8) [16]u8 {
     return mask;
 }
 
-fn readXorAddress(value: []const u8, transaction: [12]u8) Error!Address {
+pub fn readXorAddress(value: []const u8, transaction: [12]u8) Error!Address {
     if (value.len < 4) return error.Malformed;
     const port = std.mem.readInt(u16, value[2..4], .big) ^ @as(u16, cookie >> 16);
     const mask = xorMask(transaction);

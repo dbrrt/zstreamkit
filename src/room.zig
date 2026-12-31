@@ -1,11 +1,18 @@
 const std = @import("std");
 const bolt = @import("bolt");
 const bind = @import("moq/bind.zig");
+const message = @import("moq/message.zig");
+const object = @import("moq/object.zig");
+const param = @import("moq/param.zig");
 const relay_mod = @import("relay.zig");
 const udp = @import("udp.zig");
 const stop_mod = @import("stop.zig");
 const Media = @import("rtc/media.zig").Media;
-const turn_server = @import("turn/server.zig");
+const turn = @import("turn/server.zig");
+const turn_policy = @import("turn/policy.zig");
+const credentials = @import("turn/credentials.zig");
+const TurnService = @import("turn/service.zig").Service;
+const TurnListen = @import("turn/service.zig").Listen;
 
 const name_max = relay_mod.name_max;
 const max_rooms = 32;
@@ -72,7 +79,27 @@ const Hub = struct {
     host: [128]u8 = [_]u8{0} ** 128,
     host_len: u8 = 0,
     port: u16 = 0,
+    turn: ?TurnOffer = null,
 };
+
+/// What `POST /v1/turn` hands out.
+const TurnOffer = struct {
+    host: [4]u8,
+    port: ?u16,
+    tls_port: ?u16,
+    secret: Secret,
+};
+
+const Secret = struct {
+    bytes: [128]u8 = undefined,
+    len: u8 = 0,
+
+    fn slice(self: *const Secret) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+var turn_counts: turn.Counts = .{};
 
 pub var hub: Hub = .{};
 
@@ -85,9 +112,81 @@ pub const Config = struct {
     api_key: []const u8,
     /// UDP port for browser media. Null opens no socket.
     rtc_port: ?u16 = null,
-    /// UDP port for STUN and TURN. Null opens no socket.
+    /// UDP and TCP port for STUN and TURN. Null opens no socket.
     turn_port: ?u16 = null,
+    /// TCP port for TURN over TLS 1.3, with `cert_pem` and `key_pem`. Null opens no socket.
+    turns_port: ?u16 = null,
+    /// Signs TURN passwords. Empty derives one from `api_key`.
+    turn_secret: []const u8 = "",
+    /// Ports for relayed addresses, as `50000-50100`. Empty lets the system pick.
+    turn_ports: []const u8 = "",
+    /// Peer ranges to open besides the public ones, as `10.1.0.0/16`.
+    turn_allow: []const []const u8 = &.{},
+    /// The address clients are told when this host is behind NAT. Empty is `address`.
+    external_ip: []const u8 = "",
+    turn_limits: TurnLimits = .{},
 };
+
+pub const TurnLimits = struct {
+    /// Allocations of the process, at most 256.
+    allocations: u16 = turn.max_allocations,
+    /// Allocations of one identity.
+    identity_allocations: u16 = 16,
+    /// Bytes of one identity, both directions.
+    identity_bytes_per_second: u32 = 2_500_000,
+};
+
+pub const default_api_key = "zstreamkit-dev";
+
+const TurnPlan = struct { config: turn.Config, listen: TurnListen };
+
+/// Null when no TURN port is set. `secret` has to outlive the server.
+fn planTurn(config: Config, media_port: ?u16, secret: *Secret) !?TurnPlan {
+    if (config.turn_port == null and config.turns_port == null) return null;
+    const bind_ip = (std.Io.net.Ip4Address.parse(config.address, 0) catch return error.BadAddress).bytes;
+    const wildcard = std.mem.allEqual(u8, &bind_ip, 0);
+    // Clients cannot use 0.0.0.0, and guessing an interface would be wrong on some hosts.
+    if (wildcard and config.external_ip.len == 0) return error.MissingExternalIp;
+    const own = if (config.external_ip.len == 0) bind_ip else (std.Io.net.Ip4Address.parse(config.external_ip, 0) catch return error.BadExternalIp).bytes;
+
+    if (config.turn_secret.len > secret.bytes.len) return error.BadTurnSecret;
+    if (config.turn_secret.len > 0) {
+        @memcpy(secret.bytes[0..config.turn_secret.len], config.turn_secret);
+        secret.len = @intCast(config.turn_secret.len);
+    } else {
+        // Everybody knows the default key, and with it the passwords.
+        if (bind_ip[0] != 127 and std.mem.eql(u8, config.api_key, default_api_key)) return error.MissingTurnSecret;
+        std.crypto.auth.hmac.sha2.HmacSha256.create(secret.bytes[0..32], "zstreamkit turn", config.api_key);
+        secret.len = 32;
+    }
+
+    var policy: turn_policy.Policy = .{
+        .own = own,
+        .local = if (wildcard) .{ 127, 0, 0, 1 } else bind_ip,
+        .media_port = media_port,
+    };
+    if (config.turn_allow.len > policy.allow.len) return error.TooManyRanges;
+    for (config.turn_allow, 0..) |text, i| policy.allow[i] = try .parse(text);
+    policy.allow_len = @intCast(config.turn_allow.len);
+    return .{
+        .config = .{
+            .secret = secret.slice(),
+            .bind = bind_ip,
+            .policy = policy,
+            .ports = if (config.turn_ports.len == 0) null else try .parse(config.turn_ports),
+            .total = config.turn_limits.allocations,
+            .per_identity = config.turn_limits.identity_allocations,
+            .bytes_per_second = config.turn_limits.identity_bytes_per_second,
+        },
+        .listen = .{
+            .address = bind_ip,
+            .port = config.turn_port,
+            .tls_port = config.turns_port,
+            .cert_pem = config.cert_pem,
+            .key_pem = config.key_pem,
+        },
+    };
+}
 
 pub fn start(config: Config) !void {
     try boot(std.heap.page_allocator, config.api_key, config.address, config.port);
@@ -95,10 +194,16 @@ pub fn start(config: Config) !void {
     var media_listener: udp.Listener(Media) = .{ .context = &media };
     if (config.rtc_port) |port| try media_listener.start(config.address, port);
     defer media_listener.stop();
-    var turn: turn_server.Server = .{};
-    var turn_listener: udp.Listener(turn_server.Server) = .{ .context = &turn };
-    if (config.turn_port) |port| try turn_listener.start(config.address, port);
-    defer turn_listener.stop();
+    var secret: Secret = .{};
+    const plan = try planTurn(config, if (config.rtc_port == null) null else media_listener.port, &secret);
+    const service = if (plan) |p| try TurnService.create(std.heap.page_allocator, p.config, &turn_counts, p.listen) else null;
+    defer if (service) |s| s.destroy();
+    if (service) |s| hub.turn = .{
+        .host = plan.?.config.policy.own,
+        .port = if (config.turn_port == null) null else s.port,
+        .tls_port = if (config.turns_port == null) null else s.tls_port,
+        .secret = secret,
+    };
     var limits: bolt.Limits = .{};
     // Browser preflight is OPTIONS. Room deletes are DELETE. Both need the extended method set.
     limits.allow_extended_methods = true;
@@ -134,10 +239,12 @@ pub fn quicHooks() bind.Hooks {
         .admit = admitHook,
         .announce = announceHook,
         .subscribe = subscribeHook,
+        .stored = storedHook,
+        .copyStored = copyStoredHook,
+        .copyHeld = copyHeldHook,
         .pause = pauseHook,
         .status = statusHook,
         .fetch = fetchHook,
-        .deliverTail = deliverTail,
         .ingestAlias = ingestAliasHook,
         .endGroup = endGroupHook,
         .endTrack = endTrackHook,
@@ -295,21 +402,32 @@ fn announceHook(session: u32, track: []const u8, alias: u64) anyerror!void {
     if (created) if (roomBySession(session)) |room| noteCatalog(room);
 }
 
-fn subscribeHook(session: u32, publisher: []const u8, track: []const u8, wire: []u8, filter: @import("moq/message.zig").SubscribeFilter) anyerror!bind.Subscribed {
+fn subscribeHook(session: u32, publisher: []const u8, track: []const u8) anyerror!bind.Subscribed {
     lock();
     defer unlock();
-    const idx = try hub.relay.subscribe(session, publisher, track, filter);
-    const copied = switch (filter) {
-        .latest => hub.relay.copyLatest(idx, wire),
-        .current_group => hub.relay.copyOrigin(idx, wire),
-    };
-    return .{
-        .alias = hub.relay.tracks[idx].alias,
-        .wire_len = if (copied) |bytes| bytes.len else 0,
-        .largest = hub.relay.largest(idx),
-        .catchup = filter == .current_group,
-        .track = idx,
-    };
+    const idx = try hub.relay.subscribe(session, publisher, track, .latest);
+    return .{ .alias = hub.relay.tracks[idx].alias, .largest = hub.relay.largest(idx), .track = idx };
+}
+
+/// What a new subscription gets first. Without a range that is the latest object.
+fn storedHook(track: u16, range: ?message.FetchRange, order: param.Order, subgroups: param.Ranges, object_ids: param.Ranges, out: *[relay_mod.ring + 1]relay_mod.StoredRef) u8 {
+    lock();
+    defer unlock();
+    if (range) |span| return hub.relay.storedObjects(track, span.resolve(hub.relay.largest(track)), order, subgroups, object_ids, out);
+    out[0] = hub.relay.latestRef(track, subgroups, object_ids) orelse return 0;
+    return 1;
+}
+
+fn copyStoredHook(track: u16, ref: relay_mod.StoredRef, dst: []u8) ?[]u8 {
+    lock();
+    defer unlock();
+    return hub.relay.copyRef(track, ref, dst);
+}
+
+fn copyHeldHook(held: relay_mod.Held, dst: []u8) ?[]u8 {
+    lock();
+    defer unlock();
+    return hub.relay.copyHeld(held, dst);
 }
 
 fn pauseHook(session: u32, paused: bool) anyerror!void {
@@ -318,7 +436,7 @@ fn pauseHook(session: u32, paused: bool) anyerror!void {
     try hub.relay.setPaused(session, paused);
 }
 
-fn statusHook(session: u32, publisher: []const u8, track: []const u8) anyerror!?@import("moq/message.zig").Location {
+fn statusHook(session: u32, publisher: []const u8, track: []const u8) anyerror!?message.Location {
     lock();
     defer unlock();
     const owner = hub.relay.sessions[session];
@@ -327,37 +445,27 @@ fn statusHook(session: u32, publisher: []const u8, track: []const u8) anyerror!?
     return hub.relay.largest(idx);
 }
 
-fn fetchHook(session: u32, publisher: []const u8, track: []const u8, range: @import("moq/message.zig").FetchRange, dst: []u8) anyerror!bind.Fetched {
+fn fetchHook(session: u32, publisher: []const u8, track: []const u8, range: message.FetchRange, subgroups: param.Ranges, object_ids: param.Ranges, dst: []u8) anyerror!bind.Fetched {
     lock();
     defer unlock();
-    const owner = hub.relay.sessions[session];
+    const owner = &hub.relay.sessions[session];
     if (!owner.used or !owner.can_subscribe) return error.Forbidden;
     const idx = hub.relay.findTrack(owner.room[0..owner.room_len], publisher, track) orelse return error.NotFound;
     const span = range.resolve(hub.relay.largest(idx));
-    var slots: [relay_mod.ring]u8 = undefined;
-    const n = hub.relay.ringObjects(idx, span, &slots);
-    var origin = hub.relay.originIn(idx, span);
-    if (n == 0 and origin == null) return .{ .len = 0 };
+    var refs: [relay_mod.ring + 1]relay_mod.StoredRef = undefined;
+    const n = hub.relay.storedObjects(idx, span, .ascending, subgroups, object_ids, &refs);
     var used: usize = 0;
-    var writer: @import("moq/message.zig").FetchWriter = .{};
+    var writer: message.FetchWriter = .{};
     var slot_buf: [relay_mod.slot_size]u8 = undefined;
-    for (slots[0..n]) |slot| {
-        const group = hub.relay.tracks[idx].slot_group[slot];
-        if (origin) |loc| if (loc.group <= group) {
-            origin = null;
-            used += try writeFetched(&writer, dst[used..], hub.relay.copyOrigin(idx, &slot_buf) orelse continue);
-        };
-        used += try writeFetched(&writer, dst[used..], hub.relay.copySlot(idx, slot, &slot_buf) orelse continue);
+    for (refs[0..n]) |ref| {
+        used += try writeFetched(&writer, dst[used..], hub.relay.copyRef(idx, ref, &slot_buf) orelse continue);
     }
-    if (origin != null) if (hub.relay.copyOrigin(idx, &slot_buf)) |wire| {
-        used += try writeFetched(&writer, dst[used..], wire);
-    };
     return .{ .len = used, .largest = hub.relay.largestIn(idx, span) };
 }
 
 /// One stored object, after an Unknown range when the relay no longer holds what came before it.
-fn writeFetched(writer: *@import("moq/message.zig").FetchWriter, dst: []u8, wire: []const u8) !usize {
-    const got = try @import("moq/object.zig").readSubgroup(wire);
+fn writeFetched(writer: *message.FetchWriter, dst: []u8, wire: []const u8) !usize {
+    const got = try object.readSubgroup(wire);
     // FETCH has no object status. The gap it leaves is Unknown.
     if (got.status) |status| if (status != 0) return 0;
     var used: usize = 0;
@@ -368,17 +476,6 @@ fn writeFetched(writer: *@import("moq/message.zig").FetchWriter, dst: []u8, wire
     return used + try writer.object(dst[used..], got);
 }
 
-fn deliverTail(session: u32, track: u16) void {
-    lock();
-    defer unlock();
-    var extra: [relay_mod.slot_size]u8 = undefined;
-    var n: u8 = 0;
-    while (hub.relay.groupTail(track, n)) |slot| : (n += 1) {
-        const bytes = hub.relay.copySlot(track, slot, &extra) orelse continue;
-        bind.queue(session, bytes);
-    }
-}
-
 fn endGroupHook(session: u32, alias: u64, group: u64, object_id: u64) void {
     lock();
     defer unlock();
@@ -386,7 +483,7 @@ fn endGroupHook(session: u32, alias: u64, group: u64, object_id: u64) void {
     hub.relay.endGroup(idx, group, object_id);
 }
 
-fn ingestAliasHook(session: u32, obj: @import("moq/object.zig").Object, subs: []u32, wire: []u8) anyerror!bind.Ingested {
+fn ingestAliasHook(session: u32, obj: object.Object, subs: []u32, wire: []u8) anyerror!bind.Ingested {
     lock();
     defer unlock();
     const idx = hub.relay.findOwnedAlias(session, obj.alias) orelse return error.NotFound;
@@ -400,7 +497,7 @@ fn ingestAliasHook(session: u32, obj: @import("moq/object.zig").Object, subs: []
         subs[n] = id;
         n += 1;
     }
-    return .{ .subscribers = n, .wire_len = copied.len, .alias = hub.relay.tracks[idx].alias };
+    return .{ .subscribers = n, .wire_len = copied.len, .alias = hub.relay.tracks[idx].alias, .held = hub.relay.holdLatest(idx).? };
 }
 
 pub fn boot(gpa: std.mem.Allocator, api_key: []const u8, host: []const u8, port: u16) !void {
@@ -467,7 +564,7 @@ fn demoStyle(_: *const bolt.Request, resp: *bolt.Response, _: *const bolt.Params
 
 const index_body =
     "{\"name\":\"zstreamkit\",\"moq\":\"draft-23\",\"alpn\":\"moqt-23\"," ++
-    "\"routes\":[\"GET /v1/health\",\"GET /v1/metrics\",\"GET /v1/rooms\",\"POST /v1/rooms\",\"POST /v1/token\"," ++
+    "\"routes\":[\"GET /v1/health\",\"GET /v1/metrics\",\"GET /v1/rooms\",\"POST /v1/rooms\",\"POST /v1/token\",\"POST /v1/turn\"," ++
     "\"POST /v1/rooms/:name/join\",\"POST /v1/rooms/:name/tracks\"," ++
     "\"POST /v1/rooms/:name/subscribe\",\"DELETE /v1/rooms/:name/subscribe\"," ++
     "\"POST /v1/rooms/:name/objects\"," ++
@@ -551,13 +648,18 @@ fn metrics(req: *const bolt.Request, resp: *bolt.Response, _: *const bolt.Params
         people += countPeople(&room);
         tracks += userTrackCount(room.nameSlice());
     }
-    sendJson(resp, "{{\"rooms\":{d},\"participants\":{d},\"tracks\":{d},\"objects\":{d},\"dropped\":{d},\"datagrams\":{d}}}", .{
+    sendJson(resp, "{{\"rooms\":{d},\"participants\":{d},\"tracks\":{d},\"objects\":{d},\"dropped\":{d},\"datagrams\":{d}," ++
+        "\"turn\":{{\"allocations\":{d},\"relayed_bytes\":{d},\"auth_failures\":{d},\"refused_peers\":{d}}}}}", .{
         rooms,
         people,
         tracks,
         hub.relay.objects,
         bind.dropped(),
         bind.datagrams(),
+        turn_counts.allocations.load(.monotonic),
+        turn_counts.relayed_bytes.load(.monotonic),
+        turn_counts.auth_failures.load(.monotonic),
+        turn_counts.refused_peers.load(.monotonic),
     });
 }
 
@@ -619,6 +721,40 @@ fn createToken(req: *const bolt.Request, resp: *bolt.Response, _: *const bolt.Pa
         identity,
         if (allow_publish) "true" else "false",
         if (allow_subscribe) "true" else "false",
+    });
+}
+
+/// The reply is an `RTCConfiguration`, so a browser can pass it on. The credentials end with the token.
+fn createTurn(req: *const bolt.Request, resp: *bolt.Response, _: *const bolt.Params) void {
+    if (!hub.live) return fail(resp, 503, "{\"error\":\"starting\"}");
+    const presented = bearer(req) orelse return fail(resp, 401, "{\"error\":\"unauthorized\"}");
+    const grant = openToken(presented) catch return fail(resp, 401, "{\"error\":\"unauthorized\"}");
+    lock();
+    defer unlock();
+    if (findRoom(grant.roomSlice()) == null) return fail(resp, 404, "{\"error\":\"room\"}");
+    const offer = &(hub.turn orelse return fail(resp, 404, "{\"error\":\"turn\"}"));
+
+    var urls_buf: [160]u8 = undefined;
+    var urls: std.Io.Writer = .fixed(&urls_buf);
+    const h = offer.host;
+    if (offer.port) |port| {
+        for ([_][]const u8{ "udp", "tcp" }) |transport| {
+            urls.print("\"turn:{d}.{d}.{d}.{d}:{d}?transport={s}\",", .{ h[0], h[1], h[2], h[3], port, transport }) catch unreachable;
+        }
+    }
+    if (offer.tls_port) |port| {
+        urls.print("\"turns:{d}.{d}.{d}.{d}:{d}?transport=tcp\",", .{ h[0], h[1], h[2], h[3], port }) catch unreachable;
+    }
+    const list = urls.buffered();
+    var name_buf: [credentials.username_max]u8 = undefined;
+    const name = credentials.username(&name_buf, grant.exp, grant.roomSlice(), grant.identitySlice()) catch {
+        return fail(resp, 500, "{\"error\":\"response\"}");
+    };
+    sendJson(resp, "{{\"iceServers\":[{{\"urls\":[{s}],\"username\":\"{s}\",\"credential\":\"{s}\"}}],\"expires\":{d}}}", .{
+        list[0 .. list.len - 1],
+        name,
+        &credentials.password(offer.secret.slice(), name),
+        grant.exp,
     });
 }
 
@@ -724,7 +860,7 @@ fn subscribe(req: *const bolt.Request, resp: *bolt.Response, params: *const bolt
     const publisher = jsonString(req.body, "publisher", &pub_buf) orelse return fail(resp, 400, "{\"error\":\"publisher\"}");
     const track = jsonString(req.body, "track", &track_buf) orelse return fail(resp, 400, "{\"error\":\"track\"}");
     var filter_buf: [16]u8 = undefined;
-    const filter: @import("moq/message.zig").SubscribeFilter = if (jsonString(req.body, "filter", &filter_buf)) |kind| blk: {
+    const filter: message.SubscribeFilter = if (jsonString(req.body, "filter", &filter_buf)) |kind| blk: {
         if (std.mem.eql(u8, kind, "group")) break :blk .current_group;
         if (std.mem.eql(u8, kind, "latest")) break :blk .latest;
         return fail(resp, 400, "{\"error\":\"filter\"}");
@@ -839,6 +975,7 @@ const Web = bolt.App(&.{cors}, &.{
     bolt.Route.get("/v1/rooms/:name", getRoom),
     bolt.Route.delete("/v1/rooms/:name", deleteRoom),
     bolt.Route.post("/v1/token", createToken),
+    bolt.Route.post("/v1/turn", createTurn),
     bolt.Route.post("/v1/rooms/:name/join", join),
     bolt.Route.post("/v1/rooms/:name/tracks", addTrack),
     bolt.Route.post("/v1/rooms/:name/subscribe", subscribe),
@@ -1254,6 +1391,63 @@ test "browser clients can call the room api" {
     try std.testing.expect(script.body.len > 0);
 }
 
+test "a room token buys turn credentials that end with it" {
+    try boot(std.testing.allocator, "dev", "127.0.0.1", 8080);
+    defer shutdown();
+    var scratch: [1024]u8 = undefined;
+    const api = [_]bolt.Header{.{ .name = "authorization", .value = "Bearer dev" }};
+    _ = call(&scratch, .POST, "/v1/rooms", &api, "{\"name\":\"demo\"}");
+    const minted = call(&scratch, .POST, "/v1/token", &api, "{\"room\":\"demo\",\"identity\":\"alice\",\"ttl\":60}");
+    var auth: [300]u8 = "Bearer ".* ++ [_]u8{0} ** 293;
+    const token = jsonString(minted.body, "token", auth[7..]).?;
+    const headers = [_]bolt.Header{.{ .name = "authorization", .value = auth[0 .. 7 + token.len] }};
+    try std.testing.expectEqual(@as(u16, 401), call(&scratch, .POST, "/v1/turn", &.{}, "").status);
+    try std.testing.expectEqual(@as(u16, 401), call(&scratch, .POST, "/v1/turn", &api, "").status);
+    // No TURN port is open.
+    try std.testing.expectEqual(@as(u16, 404), call(&scratch, .POST, "/v1/turn", &headers, "").status);
+
+    var offer: TurnOffer = .{ .host = .{ 203, 0, 113, 5 }, .port = 3478, .tls_port = null, .secret = .{} };
+    @memcpy(offer.secret.bytes[0..3], "key");
+    offer.secret.len = 3;
+    hub.turn = offer;
+    const got = call(&scratch, .POST, "/v1/turn", &headers, "");
+    try std.testing.expectEqual(@as(u16, 200), got.status);
+    try std.testing.expect(std.mem.indexOf(u8, got.body, "\"urls\":[\"turn:203.0.113.5:3478?transport=udp\",\"turn:203.0.113.5:3478?transport=tcp\"]") != null);
+    var name_buf: [128]u8 = undefined;
+    var password_buf: [64]u8 = undefined;
+    const name = jsonString(got.body, "username", &name_buf).?;
+    try std.testing.expectEqualStrings(&credentials.password("key", name), jsonString(got.body, "credential", &password_buf).?);
+    try std.testing.expectEqualStrings("demo/alice", credentials.account(name, unixNow()).?);
+    try std.testing.expect(credentials.account(name, unixNow() + 61) == null);
+    hub.turn.?.tls_port = 5349;
+    const both = call(&scratch, .POST, "/v1/turn", &headers, "");
+    try std.testing.expect(std.mem.indexOf(u8, both.body, "turns:203.0.113.5:5349?transport=tcp") != null);
+}
+
+test "turn refuses to start with a secret everybody knows or an address nobody can use" {
+    var secret: Secret = .{};
+    const base: Config = .{ .address = "192.0.2.1", .port = 1, .api_key = default_api_key };
+    try std.testing.expect(try planTurn(base, null, &secret) == null);
+    var config = base;
+    config.turn_port = 3478;
+    try std.testing.expectError(error.MissingTurnSecret, planTurn(config, null, &secret));
+    config.address = "127.0.0.1";
+    try std.testing.expect(try planTurn(config, null, &secret) != null);
+    config.address = "0.0.0.0";
+    config.turn_secret = "chosen";
+    try std.testing.expectError(error.MissingExternalIp, planTurn(config, null, &secret));
+    config.external_ip = "203.0.113.5";
+    const plan = (try planTurn(config, 7000, &secret)).?;
+    try std.testing.expectEqualStrings("chosen", plan.config.secret);
+    try std.testing.expectEqual([4]u8{ 203, 0, 113, 5 }, plan.config.policy.own);
+    try std.testing.expect(plan.config.policy.allows(.{ .bytes = .{ 203, 0, 113, 5 }, .port = 7000 }));
+    config.turn_secret = "";
+    config.api_key = "private";
+    try std.testing.expect(try planTurn(config, null, &secret) != null);
+    config.turn_allow = &.{"10.0.0.1/8"};
+    try std.testing.expectError(error.BadRange, planTurn(config, null, &secret));
+}
+
 test "room api fans a subgroup object out to a subscriber" {
     const gpa = std.testing.allocator;
     try boot(gpa, "dev", "127.0.0.1", 8080);
@@ -1544,7 +1738,7 @@ test "alias routes each track and a large object is sent in chunks" {
     const mic_obj_pkt = try bolt.quic.writeStream(&packet, 10, 0, encoded[0..mic_obj], true);
     _ = bind.onPacket(alice_conn, packet[0..mic_obj_pkt], &out);
     var got_buf: [128]u8 = undefined;
-    const got_n = collectWire(bob_conn.send_buf[0..bob_conn.send_len], &got_buf);
+    const got_n = collectObject(bob_conn.send_buf[0..bob_conn.send_len], &got_buf);
     const beep = try moq_object.readSubgroup(got_buf[0..got_n]);
     try std.testing.expectEqualStrings("beep", beep.payload);
 
@@ -1569,13 +1763,13 @@ test "alias routes each track and a large object is sent in chunks" {
     bob_conn.send_len = 0;
     _ = bind.onPacket(alice_conn, big_pkt[0..big_pkt_n], &out);
     var part_a: [1200]u8 = undefined;
-    const a_n = collectWire(bob_conn.send_buf[0..bob_conn.send_len], &part_a);
+    const a_n = collectObject(bob_conn.send_buf[0..bob_conn.send_len], &part_a);
     try std.testing.expect(a_n > 0);
     try std.testing.expect(a_n < big_n);
     bob_conn.send_len = 0;
     _ = bind.onPacket(bob_conn, &.{0x01}, &out);
     var part_b: [1200]u8 = undefined;
-    const b_n = collectWire(bob_conn.send_buf[0..bob_conn.send_len], &part_b);
+    const b_n = collectObject(bob_conn.send_buf[0..bob_conn.send_len], &part_b);
     var joined: [2200]u8 = undefined;
     @memcpy(joined[0..a_n], part_a[0..a_n]);
     @memcpy(joined[a_n..][0..b_n], part_b[0..b_n]);
@@ -2166,12 +2360,12 @@ test "a late moq subscriber receives the current group from its first object" {
     try std.testing.expectEqual(@as(u64, 1), ok.largest.?.object);
 
     var key_buf: [64]u8 = undefined;
-    const key_got = collectObject(out[0..sub_reply], &key_buf);
+    const key_got = collectStream(out[0..sub_reply], 7, &key_buf);
     const key = try moq_object.readSubgroup(key_buf[0..key_got]);
     try std.testing.expectEqualStrings("key", key.payload);
 
     var delta_buf: [64]u8 = undefined;
-    const delta_got = collectObject(bob_conn.send_buf[0..bob_conn.send_len], &delta_buf);
+    const delta_got = collectStream(out[0..sub_reply], 11, &delta_buf);
     const delta = try moq_object.readSubgroup(delta_buf[0..delta_got]);
     try std.testing.expectEqualStrings("delta", delta.payload);
 
@@ -2436,10 +2630,9 @@ test "metrics count stored objects, dropped sends, and datagrams" {
 
     var burst: [2048]u8 = undefined;
     var used: usize = 0;
-    const labels = [_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q" };
-    for (labels, 0..) |label, i| {
+    for (0..32) |i| {
         var encoded: [32]u8 = undefined;
-        const n = try moq_object.writeSubgroup(&encoded, alias, 1, @intCast(i), label);
+        const n = try moq_object.writeSubgroup(&encoded, alias, 1, @intCast(i), "a");
         var frame: [64]u8 = undefined;
         const framed = try bolt.quic.writeStream(&frame, 6 + @as(u64, i) * 4, 0, encoded[0..n], true);
         @memcpy(burst[used..][0..framed], frame[0..framed]);
@@ -2530,26 +2723,10 @@ test "unknown request, update, status, and fetch stay on the session" {
     var upd_buf: [256]u8 = undefined;
     const upd_got = collectWire(out[0..upd_reply], &upd_buf);
     try std.testing.expect(upd_got > 0);
-    var saw_key = false;
-    var pos: usize = 0;
-    while (pos < upd_got) {
-        const msg = moq_message.readMessage(upd_buf[pos..upd_got]) catch break;
-        if (msg.type_id == moq_message.request_ok_type) break;
-        pos += msg.consumed;
-    }
-    const Catch = struct {
-        var payload: []const u8 = "";
-        fn see(_: *anyopaque, slice: bolt.quic.StreamSlice) void {
-            if (slice.id % 4 == 3 and slice.id != 3) payload = slice.data;
-        }
-    };
-    Catch.payload = "";
-    bolt.quic.readStreams(out[0..upd_reply], undefined, Catch.see);
-    if (Catch.payload.len != 0) {
-        const origin = try moq_object.readSubgroup(Catch.payload);
-        saw_key = std.mem.eql(u8, origin.payload, "key");
-    }
-    try std.testing.expect(saw_key);
+    // Stream 7 was the latest object. The current group follows it.
+    var origin_buf: [64]u8 = undefined;
+    const origin = try moq_object.readSubgroup(origin_buf[0..collectStream(out[0..upd_reply], 11, &origin_buf)]);
+    try std.testing.expectEqualStrings("key", origin.payload);
 
     const bad_upd = try moq_message.writeRequestUpdate(&body, 3, 1, null, null);
     const bad_reply = bind.onPacket(bob_conn, packet[0..try bolt.quic.writeStream(&packet, 8, 0, body[0..bad_upd], false)], &out);

@@ -17,6 +17,9 @@ pub const relay = relay_mod;
 pub const start = room_mod.start;
 pub const stop = @import("stop.zig").stop;
 pub const Config = room_mod.Config;
+pub const default_api_key = room_mod.default_api_key;
+pub const stun = @import("turn/stun.zig");
+pub const turn_client = @import("turn/client.zig");
 
 test {
     _ = wire_mod;
@@ -29,5 +32,10 @@ test {
     _ = @import("udp.zig");
     _ = @import("rtc/media.zig");
     _ = @import("turn/stun.zig");
+    _ = @import("turn/credentials.zig");
+    _ = @import("turn/policy.zig");
     _ = @import("turn/server.zig");
+    _ = @import("turn/stream.zig");
+    _ = @import("turn/service.zig");
+    _ = @import("turn/turn_test.zig");
 }

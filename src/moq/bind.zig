@@ -19,6 +19,8 @@ pub const Ingested = struct {
     wire_len: usize,
     /// The alias subscribers know the track by.
     alias: u64,
+    /// Where the relay keeps the object.
+    held: relay.Held,
 };
 
 pub const Fetched = struct {
@@ -35,6 +37,8 @@ pub const Hooks = struct {
     subscribe: *const fn (session: u32, publisher: []const u8, track: []const u8) anyerror!Subscribed,
     stored: *const fn (track: u16, range: ?message.FetchRange, order: param.Order, subgroups: param.Ranges, object_ids: param.Ranges, out: *[relay.ring + 1]relay.StoredRef) u8,
     copyStored: *const fn (track: u16, ref: relay.StoredRef, dst: []u8) ?[]u8,
+    /// The object `held` names, while the ring still has it.
+    copyHeld: *const fn (held: relay.Held, dst: []u8) ?[]u8,
     pause: *const fn (session: u32, paused: bool) anyerror!void,
     status: *const fn (session: u32, publisher: []const u8, track: []const u8) anyerror!?message.Location,
     fetch: *const fn (session: u32, publisher: []const u8, track: []const u8, range: message.FetchRange, subgroups: param.Ranges, object_ids: param.Ranges, dst: []u8) anyerror!Fetched,
@@ -149,7 +153,7 @@ const no_stream = std.math.maxInt(u64);
 const stream_cap = relay.max_payload + 128 + 1500;
 /// One QUIC packet can carry about this much STREAM payload. The rest waits for the next packet.
 const quic_chunk = 1000;
-/// Packets `push` sends to one connection in a row.
+/// Packets `push` sends to each connection.
 const push_packets = 32;
 
 const Stream = struct {
@@ -188,6 +192,13 @@ const Outbox = struct {
     off: u32 = 0,
     len: u32 = 0,
     bytes: [relay.slot_size]u8 = undefined,
+};
+
+/// An object that found the queue full. Its bytes stay in the ring until a box frees.
+const Waiting = struct {
+    held: relay.Held = .{},
+    priority: u8 = param.default_priority,
+    deadline_ms: i64 = 0,
 };
 
 /// Objects waiting on one connection. The head is the object in flight.
@@ -232,6 +243,9 @@ const Link = struct {
     out_tail: u8 = 0,
     out_count: u8 = 0,
     out_objects: u8 = 0,
+    /// In arrival order. Empty unless the queue is full. One ring slot stays free for a refused publish.
+    waiting: [relay.ring - 1]Waiting = [_]Waiting{.{}} ** (relay.ring - 1),
+    wait_count: u8 = 0,
 };
 
 var hooks: ?Hooks = null;
@@ -335,7 +349,7 @@ pub fn drain(step: Drain) usize {
         if (!link.used or link.closing) continue;
         const conn = link.conn orelse continue;
         // What went out in the step before has had time to arrive.
-        const empty = link.out_count == 0 and conn.send_len == 0;
+        const empty = link.out_count == 0 and link.wait_count == 0 and conn.send_len == 0;
         if (step == .force or (step == .finish and empty)) closeLink(link, message.close_none) else open += 1;
     }
     flushAll();
@@ -344,15 +358,15 @@ pub fn drain(step: Drain) usize {
 
 /// Send what is queued without waiting for a datagram to arrive. `fd` is the UDP socket of the worker.
 pub fn push(fd: std.posix.fd_t) void {
-    for (links) |*link| {
-        if (!link.used) continue;
-        const conn = link.conn orelse continue;
-        for (0..push_packets) |_| {
-            flushOut(link);
-            if (conn.send_len == 0 or !conn.levels[2].installed or conn.peer_cid_count == 0 or !conn.path.verified) break;
+    for (0..push_packets) |_| {
+        flushAll();
+        for (links) |*link| {
+            if (!link.used) continue;
+            const conn = link.conn orelse continue;
+            if (conn.send_len == 0 or !conn.levels[2].installed or conn.peer_cid_count == 0 or !conn.path.verified) continue;
             var packet: [2048]u8 = undefined;
             const pn = conn.spaces[2].next_send;
-            const n = bolt.quic.writeShortPacket(&packet, conn.peer_cids[0].slice(), conn.send_buf[0..conn.send_len], conn.levels[2].server, pn) catch break;
+            const n = bolt.quic.writeShortPacket(&packet, conn.peer_cids[0].slice(), conn.send_buf[0..conn.send_len], conn.levels[2].server, pn) catch continue;
             conn.spaces[2].next_send = pn + 1;
             conn.send_len = 0;
             conn.want_send = false;
@@ -688,13 +702,16 @@ fn applyLocation(sub: *BoundSub, location: ?param.Filter, largest: ?message.Loca
 }
 
 fn deliverStored(visit: anytype, sub: *const BoundSub, location: ?param.Filter) void {
-    const range: ?message.FetchRange = if (location) |filter| message.FetchRange.of(filter) else null;
+    const range: ?message.FetchRange = switch (location orelse .none) {
+        .none => null,
+        else => |filter| message.FetchRange.of(filter),
+    };
     var refs: [relay.ring + 1]relay.StoredRef = undefined;
     const count = visit.api.stored(sub.track, range, sub.order, sub.subgroups, sub.object_ids, &refs);
     var wire: [relay.slot_size]u8 = undefined;
     for (refs[0..count]) |ref| {
         const bytes = visit.api.copyStored(sub.track, ref, &wire) orelse continue;
-        _ = sendObjectTo(visit, visit.link, bytes, sub.priority, sub.timeout_ms);
+        _ = sendObjectTo(visit, visit.link, bytes, sub.priority, sub.timeout_ms, null);
     }
 }
 
@@ -951,7 +968,7 @@ fn publishTo(link: *Link, tracks: *relay.Relay, idx: u16, id: u64, buf: []u8) bo
     link.next_request += 2;
     _ = rememberSub(link, id, link.next_request - 2, track.alias, idx, publisher, name, .latest);
     var wire: [relay.slot_size]u8 = undefined;
-    if (tracks.copyLatest(idx, &wire)) |bytes| _ = enqueueObject(link, bytes, param.default_priority, null);
+    if (tracks.copyLatest(idx, &wire)) |bytes| _ = enqueueObject(link, bytes, param.default_priority, null, null);
     return true;
 }
 
@@ -1025,7 +1042,7 @@ fn deliver(visit: anytype, obj: object.Object, as_datagram: bool) void {
             if (dgram_len != 0) {
                 _ = sendDatagramTo(visit, peer, dgram[0..dgram_len], sub.priority, sub.timeout_ms);
             } else {
-                _ = sendObjectTo(visit, peer, wire[0..ingested.wire_len], sub.priority, sub.timeout_ms);
+                _ = sendObjectTo(visit, peer, wire[0..ingested.wire_len], sub.priority, sub.timeout_ms, ingested.held);
             }
             notifyState(peer, sub, loc, null);
         }
@@ -1033,7 +1050,7 @@ fn deliver(visit: anytype, obj: object.Object, as_datagram: bool) void {
             if (dgram_len != 0) {
                 _ = sendDatagramTo(visit, peer, dgram[0..dgram_len], param.default_priority, null);
             } else {
-                _ = sendObjectTo(visit, peer, wire[0..ingested.wire_len], param.default_priority, null);
+                _ = sendObjectTo(visit, peer, wire[0..ingested.wire_len], param.default_priority, null, ingested.held);
             }
         }
     }
@@ -1051,7 +1068,27 @@ fn subPasses(sub: *const BoundSub, obj: object.Object) bool {
 fn notifyState(link: *Link, sub: *const BoundSub, largest: ?message.Location, paused: ?bool) void {
     var buf: [64]u8 = undefined;
     const n = message.writeStateNotify(&buf, largest, paused) catch return;
-    _ = sayNotify(link, sub.stream, buf[0..n]);
+    sayNotify(link, sub.stream, buf[0..n]);
+}
+
+/// Queue a notify. One that still waits on the same stream is replaced, so a burst sends only the newest.
+fn sayNotify(link: *Link, stream_id: u64, data: []const u8) void {
+    const stream = streamFor(link, stream_id) orelse return;
+    var i: u8 = 0;
+    while (i < link.out_count) : (i += 1) {
+        const box = &link.outq[(link.out_head + i) % out_boxes];
+        if (!box.used or !box.notify or box.id != stream_id or box.off != 0 or box.base + box.len != stream.sent) continue;
+        @memcpy(box.bytes[0..data.len], data);
+        box.len = @intCast(data.len);
+        stream.sent = box.base + data.len;
+        return;
+    }
+    // A notify is optional. The last boxes stay free for replies.
+    if (link.out_count + 2 > out_boxes) return;
+    const before = link.out_count;
+    if (say(link, stream_id, data, false) and link.out_count > before) {
+        link.outq[(link.out_tail + out_boxes - 1) % out_boxes].notify = true;
+    }
 }
 
 /// Queue one already-encoded subgroup on a subscriber connection.
@@ -1061,13 +1098,15 @@ pub fn queue(session: u32, wire: []const u8) void {
     const dest = if (session < by_session.len) by_session[session] else null;
     const conn = dest orelse return;
     const peer = linkFor(conn);
-    if (enqueueObject(peer, wire, param.default_priority, null) == null) return;
+    if (enqueueObject(peer, wire, param.default_priority, null, null) == null) return;
     flushOut(peer);
 }
 
-fn sendObjectTo(visit: anytype, peer: *Link, wire: []const u8, priority: u8, timeout_ms: ?u64) bool {
+fn sendObjectTo(visit: anytype, peer: *Link, wire: []const u8, priority: u8, timeout_ms: ?u64, held: ?relay.Held) bool {
     if (wire.len == 0 or wire.len > relay.slot_size) return false;
-    const box = enqueueObject(peer, wire, priority, timeout_ms) orelse return false;
+    if (outFull(peer)) expireOut(peer);
+    refill(visit.api, peer);
+    const box = enqueueObject(peer, wire, priority, timeout_ms, held) orelse return false;
     if (peer.conn == visit.link.conn and peer.out_count == 1) {
         box.off = emitChunk(visit, box);
         if (box.off >= box.len) popOut(peer);
@@ -1081,32 +1120,136 @@ fn sendDatagramTo(visit: anytype, peer: *Link, dgram: []const u8, priority: u8, 
     return true;
 }
 
-fn enqueueObject(link: *Link, wire: []const u8, priority: u8, timeout_ms: ?u64) ?*Outbox {
-    if (link.out_objects >= out_queue or link.out_count >= out_boxes) expireOut(link);
-    if (link.out_objects >= out_queue or link.out_count >= out_boxes) {
-        if (!evictLowerPriority(link, priority)) {
+/// Null when the object did not get a box. One the ring holds waits there. Any other is dropped.
+fn enqueueObject(link: *Link, wire: []const u8, priority: u8, timeout_ms: ?u64, held: ?relay.Held) ?*Outbox {
+    const deadline_ms = deadlineFor(timeout_ms);
+    if (outFull(link)) expireOut(link);
+    if (outFull(link)) {
+        if (held) |ref| {
+            if (!wait(link, .{ .held = ref, .priority = priority, .deadline_ms = deadline_ms })) return null;
+        } else if (!evictLowerPriority(link, priority)) {
             dropped_objects += 1;
             return null;
         }
     }
+    const slot = objectBox(link, priority, deadline_ms);
+    slot.len = @intCast(wire.len);
+    @memcpy(slot.bytes[0..wire.len], wire);
+    return slot;
+}
+
+fn outFull(link: *const Link) bool {
+    return link.out_objects >= out_queue or link.out_count >= out_boxes;
+}
+
+/// The next free box, set up for one object on a new stream. The caller writes `bytes` and `len`.
+fn objectBox(link: *Link, priority: u8, deadline_ms: i64) *Outbox {
     const slot = &link.outq[link.out_tail];
     slot.used = true;
     slot.datagram = false;
     slot.object = true;
     slot.notify = false;
     slot.priority = priority;
-    slot.deadline_ms = deadlineFor(timeout_ms);
+    slot.deadline_ms = deadline_ms;
     slot.id = link.next_uni;
     slot.base = 0;
     slot.fin = true;
     slot.off = 0;
-    slot.len = @intCast(wire.len);
-    @memcpy(slot.bytes[0..wire.len], wire);
+    slot.len = 0;
     link.next_uni += 4;
     link.out_tail = (link.out_tail + 1) % out_boxes;
     link.out_count += 1;
     link.out_objects += 1;
     return slot;
+}
+
+/// Remember an object until a box frees. True when an older box was evicted and `item` should take it now.
+fn wait(link: *Link, item: Waiting) bool {
+    var s: u8 = 0;
+    while (s < link.wait_count) {
+        const other = link.waiting[s].held;
+        if (other.track == item.held.track and other.slot == item.held.slot and other.gen != item.held.gen) {
+            unwait(link, s);
+            dropped_objects += 1;
+        } else {
+            s += 1;
+        }
+    }
+    if (link.wait_count < link.waiting.len) {
+        link.waiting[link.wait_count] = item;
+        link.wait_count += 1;
+        return false;
+    }
+    var out_victim: ?u8 = null;
+    var worst: u8 = item.priority;
+    var i: u8 = 0;
+    while (i < link.out_count) : (i += 1) {
+        const box = &link.outq[(link.out_head + i) % out_boxes];
+        if (!box.object or box.off != 0) continue;
+        if (box.priority > worst or (out_victim != null and box.priority == worst)) {
+            worst = box.priority;
+            out_victim = i;
+        }
+    }
+    var wait_victim: ?u8 = null;
+    for (link.waiting[0..link.wait_count], 0..) |other, w| {
+        if (other.priority > worst or (other.priority == worst and other.priority > item.priority)) {
+            worst = other.priority;
+            wait_victim = @intCast(w);
+        }
+    }
+    if (wait_victim) |at| {
+        unwait(link, at);
+        dropped_objects += 1;
+        link.waiting[link.wait_count] = item;
+        link.wait_count += 1;
+        return false;
+    }
+    if (out_victim) |at| {
+        removeOutAt(link, at);
+        dropped_objects += 1;
+        if (hooks) |api| {
+            var best: u8 = 0;
+            for (link.waiting[0..link.wait_count], 0..) |other, w| {
+                if (other.priority < link.waiting[best].priority) best = @intCast(w);
+            }
+            if (link.waiting[best].priority <= item.priority) {
+                refill(api, link);
+                if (link.wait_count < link.waiting.len) {
+                    link.waiting[link.wait_count] = item;
+                    link.wait_count += 1;
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    dropped_objects += 1;
+    return false;
+}
+
+fn unwait(link: *Link, at: u8) void {
+    std.mem.copyForwards(Waiting, link.waiting[at .. link.wait_count - 1], link.waiting[at + 1 .. link.wait_count]);
+    link.wait_count -= 1;
+}
+
+/// Move waiting objects into the boxes that are free, the highest priority first.
+/// It reads the ring, so the caller must not hold the lock of the relay.
+fn refill(api: Hooks, link: *Link) void {
+    while (link.wait_count > 0 and !outFull(link)) {
+        var best: u8 = 0;
+        for (link.waiting[0..link.wait_count], 0..) |other, i| {
+            if (other.priority < link.waiting[best].priority) best = @intCast(i);
+        }
+        const item = link.waiting[best];
+        unwait(link, best);
+        const late = item.deadline_ms != 0 and nowMs() >= item.deadline_ms;
+        const free = &link.outq[link.out_tail];
+        const bytes = if (late) null else api.copyHeld(item.held, &free.bytes);
+        if (bytes) |wire| {
+            objectBox(link, item.priority, item.deadline_ms).len = @intCast(wire.len);
+        } else dropped_objects += 1;
+    }
 }
 
 fn enqueueDatagram(link: *Link, dgram: []const u8, priority: u8, timeout_ms: ?u64) ?*Outbox {
@@ -1186,6 +1329,15 @@ fn expireOut(link: *Link) void {
             i += 1;
         }
     }
+    var w: u8 = 0;
+    while (w < link.wait_count) {
+        if (link.waiting[w].deadline_ms != 0 and now >= link.waiting[w].deadline_ms) {
+            unwait(link, w);
+            dropped_objects += 1;
+        } else {
+            w += 1;
+        }
+    }
 }
 
 fn dropOutStream(link: *Link, stream_id: u64) void {
@@ -1248,6 +1400,7 @@ fn clearOut(link: *Link) void {
     link.out_tail = 0;
     link.out_count = 0;
     link.out_objects = 0;
+    link.wait_count = 0;
 }
 
 fn emitChunk(visit: anytype, box: *Outbox) u32 {
@@ -1263,43 +1416,54 @@ fn emitChunk(visit: anytype, box: *Outbox) u32 {
     return off;
 }
 
+/// One box from each connection in turn, so a long queue does not hold the others.
+/// It reads the ring, so the caller must not hold the lock of the relay.
 fn flushAll() void {
-    for (links) |*link| flushOut(link);
+    const api = hooks orelse return;
+    for (links) |*link| if (link.used) expireOut(link);
+    var moved = true;
+    while (moved) {
+        moved = false;
+        for (links) |*link| {
+            if (!link.used) continue;
+            refill(api, link);
+            if (flushOne(link)) moved = true;
+        }
+    }
 }
 
 fn flushOut(link: *Link) void {
+    expireOut(link);
+    while (flushOne(link)) {}
+}
+
+/// Hand the box at the head to QUIC. False when none is left or the packet is full.
+fn flushOne(link: *Link) bool {
     const conn = link.conn orelse {
         clearOut(link);
-        return;
+        return false;
     };
-    expireOut(link);
-    while (link.out_count > 0) {
-        const box = &link.outq[link.out_head];
-        if (box.datagram) {
-            var frame: [1200]u8 = undefined;
-            const n = writeDatagramFrame(&frame, box.bytes[0..box.len]) orelse {
-                popOut(link);
-                continue;
-            };
-            if (!bolt.quic.queueFrames(conn, frame[0..n])) return;
-            popOut(link);
-            continue;
-        }
-        if (box.off >= box.len) {
-            popOut(link);
-            continue;
-        }
-        while (box.off < box.len) {
-            const remain = box.len - box.off;
-            const take: u32 = @min(remain, quic_chunk);
-            const fin = box.fin and box.off + take == box.len;
-            var frame: [quic_chunk + 64]u8 = undefined;
-            const n = bolt.quic.writeStream(&frame, box.id, box.base + box.off, box.bytes[box.off..][0..take], fin) catch return;
-            if (!bolt.quic.queueFrames(conn, frame[0..n])) return;
-            box.off += take;
+    if (link.out_count == 0) return false;
+    const box = &link.outq[link.out_head];
+    if (box.datagram) {
+        var frame: [1200]u8 = undefined;
+        if (writeDatagramFrame(&frame, box.bytes[0..box.len])) |n| {
+            if (!bolt.quic.queueFrames(conn, frame[0..n])) return false;
         }
         popOut(link);
+        return true;
     }
+    while (box.off < box.len) {
+        const remain = box.len - box.off;
+        const take: u32 = @min(remain, quic_chunk);
+        const fin = box.fin and box.off + take == box.len;
+        var frame: [quic_chunk + 64]u8 = undefined;
+        const n = bolt.quic.writeStream(&frame, box.id, box.base + box.off, box.bytes[box.off..][0..take], fin) catch return false;
+        if (!bolt.quic.queueFrames(conn, frame[0..n])) return false;
+        box.off += take;
+    }
+    popOut(link);
+    return true;
 }
 
 fn emit(visit: anytype, id: u64, offset: u64, data: []const u8, fin: bool) bool {
@@ -1655,6 +1819,7 @@ fn say(link: *Link, stream_id: u64, data: []const u8, fin: bool) bool {
             @memcpy(tail.bytes[tail.len..][0..data.len], data);
             tail.len += @intCast(data.len);
             tail.fin = fin;
+            tail.notify = false;
             stream.sent += data.len;
             return true;
         }
@@ -1663,6 +1828,10 @@ fn say(link: *Link, stream_id: u64, data: []const u8, fin: bool) bool {
     const box = &link.outq[link.out_tail];
     box.used = true;
     box.datagram = false;
+    box.object = false;
+    box.notify = false;
+    box.priority = param.default_priority;
+    box.deadline_ms = 0;
     box.id = stream_id;
     box.base = stream.sent;
     box.fin = fin;

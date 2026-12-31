@@ -11,6 +11,14 @@ pub const StoredRef = struct {
     object_id: u64 = 0,
 };
 
+/// A ring slot at the time one object was written to it.
+pub const Held = struct {
+    track: u16 = 0,
+    slot: u8 = 0,
+    gen: u32 = 0,
+    alias: u64 = 0,
+};
+
 pub const max_tracks = 64;
 pub const max_sessions = 128;
 pub const ring = 16;
@@ -499,6 +507,19 @@ pub const Relay = struct {
         if (len > dst.len) return null;
         @memcpy(dst[0..len], self.slotSlice(track, slot)[0..len]);
         return dst[0..len];
+    }
+
+    /// The object written last on `track`.
+    pub fn holdLatest(self: *const Relay, track: u16) ?Held {
+        const slot = latest(&self.tracks[track]) orelse return null;
+        return .{ .track = track, .slot = slot, .gen = self.tracks[track].slot_gen[slot], .alias = self.tracks[track].alias };
+    }
+
+    /// Null once a later object took the slot, or the track ended.
+    pub fn copyHeld(self: *Relay, held: Held, dst: []u8) ?[]u8 {
+        const track = &self.tracks[held.track];
+        if (!track.used or track.alias != held.alias or track.slot_gen[held.slot] != held.gen) return null;
+        return self.copySlot(held.track, held.slot, dst);
     }
 
     pub fn copyLatest(self: *Relay, track: u16, dst: []u8) ?[]u8 {

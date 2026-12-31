@@ -5,6 +5,7 @@ const bind = @import("moq/bind.zig");
 const message = @import("moq/message.zig");
 const object = @import("moq/object.zig");
 const auth = @import("moq/token.zig");
+const param = @import("moq/param.zig");
 const codec = @import("moq/wire.zig");
 const relay = @import("relay.zig");
 const room = @import("room.zig");
@@ -262,6 +263,40 @@ const Peer = struct {
         var body: [256]u8 = undefined;
         const n = try message.writeSubscribe(&body, self.requestId(), &.{ "demo", publisher }, track, null);
         return self.request(body[0..n]);
+    }
+
+    /// SUBSCRIBE to the camera of Alice with these parameters.
+    fn subscribeWith(self: *Peer, params: param.Params) !u64 {
+        var body: [256]u8 = undefined;
+        const n = try message.writeSubscribeWith(&body, self.requestId(), &.{ "demo", "alice" }, "camera", params);
+        return self.request(body[0..n]);
+    }
+
+    fn update(self: *Peer, id: u64, params: param.Params) !void {
+        var body: [256]u8 = undefined;
+        const n = try message.writeRequestUpdateWith(&body, self.requestId(), params);
+        try self.send(id, body[0..n], false);
+    }
+
+    /// Fan out until the relay has to drop. Bob reads nothing.
+    fn fill(self: *Peer, alias: u64, count: u64) !void {
+        for (0..count) |i| try self.put(alias, 1, i, &@as([900]u8, @splat('f')));
+    }
+
+    /// The parameters of the last PUBLISH_STATE_NOTIFY on stream `id`.
+    fn lastNotify(self: *Peer, id: u64) !?param.Params {
+        var buf: [4096]u8 = undefined;
+        const got = try self.stream(id, &buf);
+        var at: usize = 0;
+        var last: ?param.Params = null;
+        while (at < got.data.len) {
+            const msg = try message.readMessage(got.data[at..]);
+            at += msg.consumed;
+            if (msg.type_id != message.publish_state_notify_type) continue;
+            var pos: usize = 0;
+            last = try param.read(msg.body, &pos);
+        }
+        return last;
     }
 
     /// SUBSCRIBE to a track of Alice that carries a Token.
@@ -1076,4 +1111,213 @@ test "a status datagram is stored and forwarded, and status plus end of group is
     try testing.expectEqual(@as(u64, 3), got.object_id);
     try testing.expectEqual(@as(?u64, object.status_end_of_group), got.status);
     try testing.expectEqual(@as(usize, 0), got.payload.len);
+}
+
+fn pair(alice: *Peer, bob: *Peer) !u64 {
+    try open();
+    alice.* = try Peer.join("alice");
+    bob.* = try Peer.join("bob");
+    return alice.publish("camera");
+}
+
+test "descending group order sends the newer stored group first" {
+    var alice: Peer = undefined;
+    var bob: Peer = undefined;
+    const camera = try pair(&alice, &bob);
+    defer room.shutdown();
+    defer alice.close();
+    defer bob.close();
+    try alice.put(camera, 1, 0, "a0");
+    try alice.put(camera, 1, 1, "a1");
+    try alice.put(camera, 2, 0, "b0");
+    const all: param.Filter = .{ .start = .{ .group = 0, .object = 0 } };
+    const id = try bob.subscribeWith(.{ .location = all, .order = .descending });
+    try bob.expectObjects("b0 a0 a1");
+    try bob.send(id, "", true);
+    var carol = try Peer.join("carol");
+    defer carol.close();
+    _ = try carol.subscribeWith(.{ .location = all });
+    try carol.expectObjects("a0 a1 b0");
+}
+
+test "an absolute start delivers the stored objects from there, then the live tail" {
+    var alice: Peer = undefined;
+    var bob: Peer = undefined;
+    const camera = try pair(&alice, &bob);
+    defer room.shutdown();
+    defer alice.close();
+    defer bob.close();
+    for ([_][]const u8{ "one", "two", "three" }, 0..) |text, i| try alice.put(camera, 1, i, text);
+    _ = try bob.subscribeWith(.{ .location = .{ .start = .{ .group = 1, .object = 1 } } });
+    var carol = try Peer.join("carol");
+    defer carol.close();
+    _ = try carol.subscribeWith(.{ .location = .{ .start = .{ .group = 2, .object = 0 } } });
+    var dave = try Peer.join("dave");
+    defer dave.close();
+    _ = try dave.subscribeWith(.{});
+    try alice.put(camera, 1, 3, "four");
+    try alice.put(camera, 2, 0, "later");
+    try bob.expectObjects("two three four later");
+    try carol.expectObjects("later");
+    try dave.expectObjects("three four later");
+}
+
+test "range filters drop other subgroups until an update clears them" {
+    var alice: Peer = undefined;
+    var bob: Peer = undefined;
+    const camera = try pair(&alice, &bob);
+    defer room.shutdown();
+    defer alice.close();
+    defer bob.close();
+    const id = try bob.subscribeWith(.{ .subgroups = param.Ranges.of(&.{.{ .start = 0, .end = 0 }}) });
+    const Put = struct {
+        fn layer(peer: *Peer, alias: u64, object_id: u64, subgroup: u64, payload: []const u8) !void {
+            var wire: [256]u8 = undefined;
+            const n = try object.writeStream(&wire, .{ .alias = alias, .group = 1, .subgroup = subgroup, .object_id = object_id, .payload = payload });
+            const uni = peer.next_uni;
+            peer.next_uni += 4;
+            try peer.send(uni, wire[0..n], true);
+        }
+    };
+    try Put.layer(&alice, camera, 0, 0, "base");
+    try Put.layer(&alice, camera, 1, 1, "hidden");
+    try bob.expectObjects("base");
+    try bob.update(id, .{ .subgroups = .{} });
+    try Put.layer(&alice, camera, 2, 1, "shown");
+    try bob.expectObjects("base shown");
+    try bob.update(id, .{ .object_ids = param.Ranges.of(&.{.{ .start = 4, .end = 5 }}) });
+    try alice.put(camera, 1, 3, "low");
+    try alice.put(camera, 1, 4, "in");
+    try bob.expectObjects("base shown in");
+}
+
+test "an invalid range filter is refused and other subscriptions go on" {
+    var alice: Peer = undefined;
+    var bob: Peer = undefined;
+    const camera = try pair(&alice, &bob);
+    defer room.shutdown();
+    defer alice.close();
+    defer bob.close();
+    _ = try bob.subscribeWith(.{});
+    var body: [256]u8 = undefined;
+    const n = try message.writeSubscribeWith(&body, bob.requestId(), &.{ "demo", "alice" }, "camera", .{
+        .subgroups = param.Ranges.of(&.{.{ .start = 4, .end = 4 }}),
+    });
+    // The last range ends in the middle of its varint.
+    body[n - 1] = 0x80;
+    const id = try bob.request(body[0..n]);
+    try bob.expectError(id, 0, message.err_invalid_filter);
+    try alice.put(camera, 1, 0, "on");
+    try bob.expectObjects("on");
+}
+
+test "fill opens one fetch stream and live objects stay on subgroup streams" {
+    var alice: Peer = undefined;
+    var bob: Peer = undefined;
+    const camera = try pair(&alice, &bob);
+    defer room.shutdown();
+    defer alice.close();
+    defer bob.close();
+    try alice.put(camera, 4, 0, "origin");
+    try alice.put(camera, 4, 1, "delta");
+    _ = try bob.subscribeWith(.{ .fill = .{ .location = .{ .relative = 1 } } });
+    try alice.put(camera, 4, 2, "live");
+    try bob.drain();
+    var buf: [1024]u8 = undefined;
+    const got = try bob.stream(7, &buf);
+    try testing.expect(got.fin);
+    var reader: message.FetchReader = .{ .buf = got.data[2..] };
+    try testing.expectEqualStrings("origin", (try reader.next()).?.payload);
+    try testing.expectEqualStrings("delta", (try reader.next()).?.payload);
+    const live = try object.readSubgroup((try bob.stream(11, &buf)).data);
+    try testing.expectEqualStrings("live", live.payload);
+
+    // STOP_SENDING on the fill stream leaves the subscription up.
+    try bob.packet(&.{ 0x05, 7, 0 });
+    try alice.put(camera, 4, 3, "more");
+    try bob.drain();
+    const more = try object.readSubgroup((try bob.stream(15, &buf)).data);
+    try testing.expectEqualStrings("more", more.payload);
+}
+
+test "a full queue drops the lower priority object and keeps arrival order" {
+    var alice: Peer = undefined;
+    var bob: Peer = undefined;
+    const camera = try pair(&alice, &bob);
+    defer room.shutdown();
+    defer alice.close();
+    defer bob.close();
+    const mic = try alice.publish("mic");
+    _ = try bob.subscribeWith(.{ .priority = 200 });
+    var body: [256]u8 = undefined;
+    const n = try message.writeSubscribe(&body, bob.requestId(), &.{ "demo", "alice" }, "mic", 1);
+    _ = try bob.request(body[0..n]);
+    // The first ones leave at once. After that nothing does, and each new one has no room.
+    var sent: u64 = 0;
+    while (bind.dropped() == 0) : (sent += 1) {
+        try testing.expect(sent < 64);
+        try alice.put(camera, 1, sent, &@as([900]u8, @splat('v')));
+    }
+    try testing.expectEqual(@as(u64, 1), bind.dropped());
+    try alice.put(mic, 1, 0, "voice");
+    try testing.expectEqual(@as(u64, 2), bind.dropped());
+    try bob.drain();
+    var got: [4096]u8 = undefined;
+    var voices: usize = 0;
+    var videos: u64 = 0;
+    var id: u64 = 7;
+    while (id < 7 + 4 * 64) : (id += 4) {
+        const one = object.readSubgroup((try bob.stream(id, &got)).data) catch continue;
+        if (std.mem.eql(u8, one.payload, "voice")) voices += 1 else {
+            try testing.expectEqual(videos, one.object_id);
+            videos += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), voices);
+    // The refused one, and the newest that made room for the voice.
+    try testing.expectEqual(sent - 2, videos);
+}
+
+test "an object that waits past its delivery timeout is dropped" {
+    var alice: Peer = undefined;
+    var bob: Peer = undefined;
+    const camera = try pair(&alice, &bob);
+    defer room.shutdown();
+    defer alice.close();
+    defer bob.close();
+    var carol = try Peer.join("carol");
+    defer carol.close();
+    _ = try bob.subscribeWith(.{ .object_timeout = 50 });
+    _ = try carol.subscribeWith(.{});
+    try alice.fill(camera, 8);
+    bind.advanceClock(1000);
+    try alice.put(camera, 1, 8, "fresh");
+    var got: [8192]u8 = undefined;
+    try bob.drain();
+    const text = try bob.objects(&got);
+    try testing.expect(text.len < 8 * 900);
+    try testing.expect(std.mem.endsWith(u8, text, " fresh"));
+    try testing.expect(bind.dropped() > 0);
+    var all: [16384]u8 = undefined;
+    try carol.drain();
+    try testing.expectEqual(8 * 901 + 5, (try carol.objects(&all)).len);
+}
+
+test "a notify names the largest object, then the pause" {
+    var alice: Peer = undefined;
+    var bob: Peer = undefined;
+    const camera = try pair(&alice, &bob);
+    defer room.shutdown();
+    defer alice.close();
+    defer bob.close();
+    const id = try bob.subscribeWith(.{});
+    try testing.expect(try bob.lastNotify(id) == null);
+    try alice.put(camera, 3, 0, "one");
+    try alice.put(camera, 3, 1, "two");
+    try bob.expectObjects("one two");
+    try testing.expectEqual(param.Location{ .group = 3, .object = 1 }, (try bob.lastNotify(id)).?.largest.?);
+    try bob.update(id, .{ .paused = true });
+    try testing.expect((try bob.lastNotify(id)).?.paused.?);
+    try alice.put(camera, 3, 2, "quiet");
+    try bob.expectObjects("one two");
 }

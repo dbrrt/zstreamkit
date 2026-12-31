@@ -25,11 +25,8 @@ pub fn Listener(comptime Context: type) type {
                 .addr = @bitCast(ip4.bytes),
             });
             errdefer _ = posix.system.close(fd);
-            var bound: Peer = undefined;
-            var len: posix.socklen_t = @sizeOf(Peer);
-            if (posix.errno(posix.system.getsockname(fd, @ptrCast(&bound), &len)) != .SUCCESS) return error.AddressInUse;
+            self.port = boundPort(fd) orelse return error.AddressInUse;
             self.fd = fd;
-            self.port = std.mem.bigToNative(u16, bound.port);
             self.stopping.store(false, .release);
             self.thread = try std.Thread.spawn(.{}, run, .{self});
         }
@@ -68,13 +65,32 @@ pub fn open(address: Peer) error{AddressInUse}!posix.fd_t {
     if (posix.errno(rc) != .SUCCESS) return error.AddressInUse;
     const fd: posix.fd_t = @intCast(rc);
     errdefer _ = posix.system.close(fd);
+    try nonblocking(fd);
+    if (posix.errno(posix.system.bind(fd, @ptrCast(&address), @sizeOf(Peer))) != .SUCCESS) return error.AddressInUse;
+    return fd;
+}
+
+/// Also closes the socket on exec.
+pub fn nonblocking(fd: posix.fd_t) error{AddressInUse}!void {
     _ = posix.system.fcntl(fd, posix.F.SETFD, @as(usize, posix.FD_CLOEXEC));
     const flags = posix.system.fcntl(fd, posix.F.GETFL, @as(usize, 0));
     if (posix.errno(flags) != .SUCCESS) return error.AddressInUse;
     const nonblock: usize = 1 << @bitOffsetOf(posix.O, "NONBLOCK");
     if (posix.errno(posix.system.fcntl(fd, posix.F.SETFL, @as(usize, @intCast(flags)) | nonblock)) != .SUCCESS) return error.AddressInUse;
-    if (posix.errno(posix.system.bind(fd, @ptrCast(&address), @sizeOf(Peer))) != .SUCCESS) return error.AddressInUse;
-    return fd;
+}
+
+/// Turn a socket option on. The caller works without it.
+pub fn option(fd: posix.fd_t, level: i32, name: u32) void {
+    const on: c_int = 1;
+    _ = posix.system.setsockopt(fd, level, name, @ptrCast(&on), @sizeOf(c_int));
+}
+
+/// The local port of a bound socket, of any kind.
+pub fn boundPort(fd: posix.fd_t) ?u16 {
+    var bound: Peer = undefined;
+    var len: posix.socklen_t = @sizeOf(Peer);
+    if (posix.errno(posix.system.getsockname(fd, @ptrCast(&bound), &len)) != .SUCCESS) return null;
+    return std.mem.bigToNative(u16, bound.port);
 }
 
 /// Null when nothing is waiting.
@@ -97,10 +113,7 @@ pub const TestClient = struct {
 
     pub fn init() !TestClient {
         const fd = try open(loopback(0));
-        var bound: Peer = undefined;
-        var len: posix.socklen_t = @sizeOf(Peer);
-        if (posix.errno(posix.system.getsockname(fd, @ptrCast(&bound), &len)) != .SUCCESS) return error.AddressInUse;
-        return .{ .fd = fd, .port = std.mem.bigToNative(u16, bound.port) };
+        return .{ .fd = fd, .port = boundPort(fd) orelse return error.AddressInUse };
     }
 
     pub fn deinit(self: *TestClient) void {

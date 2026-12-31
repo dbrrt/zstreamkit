@@ -1,6 +1,7 @@
 //! Live client for the room relay. `h3` fetches /v1/health. `moq` opens two
 //! moqt-23 sessions and checks that a subgroup object reaches the subscriber.
 //! `goaway` joins one session and waits for the relay to stop.
+//! `turn` allocates a relayed address and sends one packet through it and back.
 const std = @import("std");
 const posix = std.posix;
 const bolt = @import("bolt");
@@ -8,9 +9,29 @@ const zstreamkit = @import("zstreamkit");
 
 const quic = bolt.quic;
 const quic_tls = bolt.quic_tls;
+const stun = zstreamkit.stun;
+const turn_client = zstreamkit.turn_client;
+
+const usage =
+    \\usage: zstreamkit-probe h3 <port>
+    \\       zstreamkit-probe moq <port> <publisher token> <subscriber token>
+    \\       zstreamkit-probe goaway <port> <token>
+    \\       zstreamkit-probe turn <turn port> <username> <password>
+    \\
+    \\turn echoes from 127.0.0.1, so the relay needs --turn-allow 127.0.0.0/8.
+    \\
+;
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--help")) return std.debug.print(usage, .{});
+    run(args) catch |err| {
+        if (err == error.Usage) std.debug.print(usage, .{});
+        return err;
+    };
+}
+
+fn run(args: []const [:0]const u8) !void {
     if (args.len < 3) return error.Usage;
     const port = std.fmt.parseInt(u16, args[2], 10) catch return error.Usage;
     if (std.mem.eql(u8, args[1], "h3")) {
@@ -32,7 +53,66 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("goaway ok\n", .{});
         return;
     }
+    if (std.mem.eql(u8, args[1], "turn")) {
+        if (args.len < 5) return error.Usage;
+        try turnEcho(port, args[3], args[4]);
+        std.debug.print("turn ok\n", .{});
+        return;
+    }
     return error.Usage;
+}
+
+/// The peer is a second socket of this process. It sends back what the relay hands it.
+fn turnEcho(port: u16, username: []const u8, password: []const u8) !void {
+    const fd = try udpSocket();
+    defer _ = posix.system.close(fd);
+    const peer = try udpSocket();
+    defer _ = posix.system.close(peer);
+    var at: posix.sockaddr.in = .{ .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    var at_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    if (posix.errno(posix.system.bind(peer, @ptrCast(&at), at_len)) != .SUCCESS) return error.Socket;
+    if (posix.errno(posix.system.getsockname(peer, @ptrCast(&at), &at_len)) != .SUCCESS) return error.Socket;
+    const address: stun.Address = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = std.mem.bigToNative(u16, at.port) } };
+
+    var login: turn_client.Client = .{ .username = username, .password = password };
+    var out: [1024]u8 = undefined;
+    var in: [2048]u8 = undefined;
+    const challenge = try turnAsk(fd, port, try login.allocate(&out), &in);
+    if (turn_client.errorOf(&challenge) != 401) return error.Turn;
+    try login.learn(&challenge);
+    const allocated = try turnAsk(fd, port, try login.allocate(&out), &in);
+    try turnAccepted(&login, &allocated);
+    const relayed = switch ((try allocated.xorAddress(stun.attr_xor_relayed)) orelse return error.Turn) {
+        .ip4 => |ip4| ip4,
+        .ip6 => return error.Turn,
+    };
+    const permitted = try turnAsk(fd, port, try login.permit(&out, address), &in);
+    try turnAccepted(&login, &permitted);
+
+    var payload: [32]u8 = undefined;
+    quic.randomBytes(&payload);
+    try sendUdp(fd, port, try turn_client.sendTo(&out, address, &payload));
+    if (!std.mem.eql(u8, try recvUdp(peer, &in), &payload)) return error.Turn;
+    try sendUdp(peer, relayed.port, &payload);
+    const back = try stun.read(try recvUdp(fd, &in));
+    const data = back.find(stun.attr_data) orelse return error.Turn;
+    if (back.method != stun.data or !std.mem.eql(u8, data.value, &payload)) return error.Turn;
+
+    const closed = try turnAsk(fd, port, try login.refresh(&out, 0), &in);
+    try turnAccepted(&login, &closed);
+}
+
+fn turnAsk(fd: posix.fd_t, port: u16, request: []const u8, in: []u8) !stun.Message {
+    try sendUdp(fd, port, request);
+    return stun.read(try recvUdp(fd, in));
+}
+
+fn turnAccepted(login: *const turn_client.Client, msg: *const stun.Message) !void {
+    if (msg.class != .success) {
+        std.debug.print("turn refused with {d}\n", .{turn_client.errorOf(msg) orelse 0});
+        return error.Refused;
+    }
+    try msg.checkIntegrity(&login.key());
 }
 
 /// GOAWAY on the control stream, then the close of the connection.
@@ -93,16 +173,16 @@ fn moqFanout(port: u16, alice: []const u8, bob: []const u8) !void {
 
     const sub_n = try zstreamkit.message.writeSubscribe(&msg, 1, &fields, "camera", null);
     const sub_frame = try quic.writeStream(&frame, 0, 0, msg[0..sub_n], false);
-    const sub_reply = try bob_conn.roundtrip(frame[0..sub_frame]);
-    const payload = streamPayload(sub_reply) orelse return error.Object;
+    try bob_conn.send(frame[0..sub_frame]);
+    var first: [256]u8 = undefined;
+    const payload = try nextObject(&bob_conn, &first);
     const got = try zstreamkit.object.readSubgroup(payload);
     if (!std.mem.eql(u8, got.payload, "idr")) return error.Object;
 
     const enc2 = try zstreamkit.object.writeSubgroup(&encoded, 1, 4, 1, "next");
     const obj2 = try quic.writeStream(&frame, 10, 0, encoded[0..enc2], true);
     try alice_conn.send(frame[0..obj2]);
-    const pushed = try bob_conn.recvApp();
-    const forwarded_bytes = streamPayload(pushed) orelse return error.Object;
+    const forwarded_bytes = try nextObject(&bob_conn, &first);
     const forwarded = try zstreamkit.object.readSubgroup(forwarded_bytes);
     if (!std.mem.eql(u8, forwarded.payload, "next")) return error.Object;
 
@@ -126,7 +206,7 @@ fn moqFanout(port: u16, alice: []const u8, bob: []const u8) !void {
             try bob_conn.send(&ping);
         }
         const pkt = try bob_conn.recvApp();
-        acc_n += appendStreams(pkt, acc[acc_n..]);
+        acc_n += appendObjects(pkt, acc[acc_n..]);
     }
     if (acc_n < big_n) return error.Object;
     const wide = try zstreamkit.object.readSubgroup(acc[0..big_n]);
@@ -163,17 +243,31 @@ fn expectSetup(payload: []const u8) !void {
     if (msg.type_id != zstreamkit.message.setup_type) return error.Setup;
 }
 
-fn streamPayload(payload: []const u8) ?[]const u8 {
+/// A reply or a notify can arrive in the same packet as an object, or in one before it.
+fn nextObject(session: *Session, dst: []u8) ![]const u8 {
+    for (0..4) |_| {
+        const n = appendObjects(try session.recvApp(), dst);
+        if (n != 0) return dst[0..n];
+    }
+    return error.Object;
+}
+
+/// Only the streams the relay opens for objects. Stream 3 is its control stream.
+fn appendObjects(payload: []const u8, dst: []u8) usize {
     const Box = struct {
-        var data: []const u8 = "";
+        var buf: []u8 = &.{};
+        var len: usize = 0;
         fn see(_: *anyopaque, slice: quic.StreamSlice) void {
-            if (slice.data.len > 4) data = slice.data;
+            if (slice.id & 3 != 3 or slice.id == 3) return;
+            if (len + slice.data.len > buf.len) return;
+            @memcpy(buf[len..][0..slice.data.len], slice.data);
+            len += slice.data.len;
         }
     };
-    Box.data = "";
+    Box.buf = dst;
+    Box.len = 0;
     quic.readStreams(payload, undefined, Box.see);
-    if (Box.data.len == 0) return null;
-    return Box.data;
+    return Box.len;
 }
 
 const Session = struct {
