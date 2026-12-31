@@ -56,11 +56,13 @@ pub fn run(server: *bolt.Server) void {
     if (server.udp_fd >= 0) {
         udp_fd = server.udp_fd;
         @atomicStore(bolt.Handler, &server.handler, &drain, .release);
+        // Only a wait: poll skips a negative fd. An empty list has no valid address, and Linux answers EFAULT.
+        var none = [_]posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }};
         for (0..last_step + 1) |i| {
             step.store(@intCast(i), .release);
             if (!knock(server.bound_lfd)) break;
             if (left.load(.acquire) == 0 and i >= announce_steps) break;
-            _ = posix.poll(&.{}, step_ms) catch {};
+            _ = posix.poll(&none, step_ms) catch {};
         }
     }
     server.stop();
