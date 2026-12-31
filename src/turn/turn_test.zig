@@ -580,9 +580,11 @@ fn relayOverStream(wire: *Wire, counts: *server_mod.Counts) !void {
 }
 
 fn expectNoAllocation(counts: *server_mod.Counts) !void {
+    // Only a wait: poll skips a negative fd. An empty list has no valid address, and Linux answers EFAULT.
+    var none = [_]posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }};
     for (0..100) |_| {
         if (counts.allocations.load(.monotonic) == 0) return;
-        _ = try posix.poll(&.{}, 20);
+        _ = try posix.poll(&none, 20);
     }
     return error.StillOpen;
 }
